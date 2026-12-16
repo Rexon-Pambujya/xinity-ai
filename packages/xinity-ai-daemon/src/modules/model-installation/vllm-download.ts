@@ -3,18 +3,13 @@ import { rootLogger } from "../../logger";
 import { mkdir, open, readdir, readFile, rename, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { buildRules, selectFiles } from "./file-filter";
+import { modelFileManifest, type HfTreeEntry, type IdentifiedModelFile, type ModelFile } from "./model-file-manifest";
 import { ensureCacheSpace, getDirSize } from "./cache-eviction";
 
 const log = rootLogger.child({ name: "vllm-download" });
 
 export function hfUrl(pathname: string): string {
   return `${config.hfEndpoint.replace(/\/+$/, "")}${pathname}`;
-}
-
-type HfFileEntry = {
-  path: string;
-  size: number;
-  lfs: { size: number; oid?: string } | null;
 }
 
 function authHeaders(): Record<string, string> {
@@ -26,12 +21,8 @@ function cleanEtag(raw: string): string {
   return raw.replace(/^W\//, "").replace(/"/g, "");
 }
 
-function fileSize(f: HfFileEntry): number {
-  return f.lfs?.size ?? f.size;
-}
-
-function sumFileSizes(files: readonly HfFileEntry[]): number {
-  return files.reduce((sum, f) => sum + fileSize(f), 0);
+function sumFileSizes(files: readonly ModelFile[]): number {
+  return files.reduce((sum, file) => sum + file.size, 0);
 }
 
 async function hfFetch(url: string, init?: RequestInit): Promise<Response> {
@@ -98,14 +89,14 @@ export async function downloadModel(
 
   for (const file of files) {
     let streamedBytes = 0;
-    const etag = await downloadFileToCache(model, file.path, blobsDir, commitHash, fileSize(file), { stallMs, source, sha256: file.lfs?.oid }, (bytes) => {
+    const etag = await downloadFileToCache(file, blobsDir, { stallMs, source }, (bytes) => {
       streamedBytes += bytes;
       return onProgress((completedBytes + streamedBytes) / totalBytes);
     });
 
     await linkSnapshot(snapshotDir, file.path, path.join(blobsDir, etag));
 
-    completedBytes += fileSize(file);
+    completedBytes += file.size;
     await onProgress(completedBytes / totalBytes);
   }
 
@@ -126,7 +117,7 @@ const WEIGHT_FILE = /\.(safetensors|bin|pth?)$/;
 export async function largestWeightFileBytes(model: string, revision?: string): Promise<number> {
   const listed = await listRepoFiles(model, DEFAULT_STALL_MS, revision).then(({ files }) => files, () => undefined);
   if (listed) {
-    return Math.max(0, ...listed.filter((file) => WEIGHT_FILE.test(file.path)).map(fileSize));
+    return Math.max(0, ...listed.filter((file) => WEIGHT_FILE.test(file.path)).map((file) => file.size));
   }
   const repoDir = cachedRepoDir(model);
   const commitHash = revision ?? await readFile(path.join(repoDir, "refs", "main"), "utf8").catch(() => "");
@@ -144,32 +135,28 @@ async function linkSnapshot(snapshotDir: string, filePath: string, blobPath: str
   await symlink(path.relative(parentDir, blobPath), snapshotPath);
 }
 
-async function listRepoFiles(model: string, stallMs: number, revision?: string): Promise<{ files: HfFileEntry[]; commitHash: string }> {
+async function listRepoFiles(model: string, stallMs: number, revision?: string): Promise<{ files: ModelFile[]; commitHash: string }> {
   const commitHash = revision ?? (await hfFetchJson<{ sha: string }>(hfUrl(`/api/models/${model}`), stallMs)).sha;
 
-  const entries = await hfFetchJson<Array<{ type: string; path: string; size: number; lfs?: { size: number } }>>(
+  const entries = await hfFetchJson<HfTreeEntry[]>(
     hfUrl(`/api/models/${model}/tree/${commitHash}?recursive=true`),
     stallMs,
   );
 
   return {
     commitHash,
-    files: entries
-      .filter((e) => e.type === "file")
-      .map((e) => ({ path: e.path, size: e.size, lfs: e.lfs ?? null })),
+    files: modelFileManifest(model, commitHash, entries),
   };
 }
 
 async function downloadFileToCache(
-  model: string,
-  filePath: string,
+  file: ModelFile,
   blobsDir: string,
-  commitHash: string,
-  expectedSize: number,
-  { stallMs, source, sha256 }: { stallMs: number; source?: FileSource; sha256?: string },
+  { stallMs, source }: { stallMs: number; source?: FileSource },
   onBytes: (bytes: number) => Promise<void>,
 ): Promise<string> {
-  const resolveUrl = hfUrl(`/${model}/resolve/${commitHash}/${filePath}`);
+  const { repository: model, revision, path: filePath, size: expectedSize } = file;
+  const resolveUrl = hfUrl(`/${model}/resolve/${revision}/${filePath}`);
 
   // Resolve etag (blob filename) via HEAD, preferring x-linked-etag
   const headRes = await withinStall(stallMs, (signal) => hfFetch(resolveUrl, { method: "HEAD", redirect: "follow", signal }));
@@ -182,7 +169,7 @@ async function downloadFileToCache(
   if (await Bun.file(blobPath).exists()) return etag;
 
   const incompletePath = `${blobPath}.incomplete`;
-  if (source && (await source.fetch({ model, etag, sha256, incompletePath, expectedSize, stallMs, onBytes }))) {
+  if (source && file.digest !== null && (await source.fetch({ file, etag, incompletePath, stallMs, onBytes }))) {
     await rename(incompletePath, blobPath);
     return etag;
   }
@@ -213,9 +200,9 @@ async function downloadFileToCache(
   }
 }
 
-export type FileRequest = { model: string; etag: string; sha256?: string; incompletePath: string; expectedSize: number; stallMs: number; onBytes: (bytes: number) => Promise<void> };
+export type FileRequest = { file: IdentifiedModelFile; etag: string; incompletePath: string; stallMs: number; onBytes: (bytes: number) => Promise<void> };
 
-// Tried for every file before HuggingFace. It either leaves the whole file in incompletePath and says so, or declines.
+// Tried for identified files before HuggingFace. It either leaves the whole file in incompletePath and says so, or declines.
 export type FileSource = { name: string; fetch: (request: FileRequest) => Promise<boolean> };
 
 const ATTEMPTS_WITHOUT_PROGRESS = 5;

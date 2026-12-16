@@ -118,8 +118,9 @@ const PEER_POLL_MS = 5_000;
 async function copyFromPeer(
   url: string,
   machine: string,
-  { model, etag, sha256, incompletePath, expectedSize, stallMs, onBytes }: FileRequest,
+  { file, etag, incompletePath, stallMs, onBytes }: FileRequest,
 ): Promise<boolean> {
+  const model = file.repository;
   const blobPath = `/blobs/${model}/${etag}`;
   let peerBytes = -1;
   let grewAt = Date.now();
@@ -144,7 +145,8 @@ async function copyFromPeer(
       return false;
     }
     if (outcome === "written") {
-      if (await matchesHash(incompletePath, sha256, expectedSize)) {
+      const sha256 = file.digestAlgorithm === "sha256" ? file.digest : undefined;
+      if (await matchesHash(incompletePath, sha256, file.size)) {
         return true;
       }
       await unlink(incompletePath);

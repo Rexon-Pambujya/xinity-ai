@@ -117,8 +117,12 @@ describe("peerSourceFor", () => {
     members: [],
   });
   const copyDir = path.join(testCacheDir, "copies");
-  const request = (etag: string, stallMs = 1000, sha256?: string) => ({
-    model, etag, sha256, incompletePath: path.join(copyDir, `${etag}.incomplete`), expectedSize: contents.byteLength, stallMs, onBytes: async () => {},
+  const request = (etag: string, stallMs = 1000, sha256 = new Bun.CryptoHasher("sha256").update(contents).digest("hex")) => ({
+    file: {
+      repository: model, revision: "a".repeat(40), path: "model.safetensors", size: contents.byteLength,
+      digestAlgorithm: "sha256" as const, digest: sha256,
+    },
+    etag, incompletePath: path.join(copyDir, `${etag}.incomplete`), stallMs, onBytes: async () => {},
   });
   const peerFile = (state: object) => Response.json(state, { status: 404 });
 

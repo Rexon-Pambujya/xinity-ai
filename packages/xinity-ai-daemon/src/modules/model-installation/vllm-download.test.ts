@@ -243,7 +243,7 @@ describe("downloadModel resume edge cases", () => {
   async function downloadFrom(
     files: Record<string, Uint8Array>,
     respond: (file: string, attempt: number, init?: RequestInit) => Response | Promise<Response> | undefined = () => undefined,
-    { stallMs, source }: { stallMs?: number; source?: FileSource } = {},
+    { stallMs, source, oid }: { stallMs?: number; source?: FileSource; oid?: string } = {},
   ) {
     const gets: { file: string; headers: RequestInit["headers"] }[] = [];
     const progress: number[] = [];
@@ -255,7 +255,7 @@ describe("downloadModel resume edge cases", () => {
         return Response.json({ sha: commitHash });
       }
       if (url === `https://huggingface.co/api/models/${model}/tree/${commitHash}?recursive=true`) {
-        return Response.json(Object.entries(files).map(([file, bytes]) => ({ type: "file", path: file, size: bytes.byteLength })));
+        return Response.json(Object.entries(files).map(([file, bytes]) => ({ type: "file", path: file, size: bytes.byteLength, oid })));
       }
       const file = url.startsWith(resolvePrefix) ? url.slice(resolvePrefix.length) : undefined;
       if (file === undefined || !(file in files)) {
@@ -402,23 +402,38 @@ describe("downloadModel resume edge cases", () => {
     expect(new Uint8Array(fs.readFileSync(blobPath("model.safetensors")))).toEqual(contents);
     expect(progress.at(-1)).toBe(1);
   });
-  test("takes a file from the source tried first, without asking HuggingFace for it", async () => {
-    const source: FileSource = { name: "elsewhere", fetch: async ({ incompletePath }) => {
+  test("passes only selected manifest files to the source and keeps the cache ETag separate", async () => {
+    const oid = "b".repeat(40);
+    const source: FileSource = { name: "elsewhere", fetch: async ({ file, etag, incompletePath }) => {
+      expect(file).toEqual({
+        repository: model, revision: commitHash, path: "config.json", size: contents.byteLength,
+        digestAlgorithm: "git-sha1", digest: oid,
+      });
+      expect(etag).toBe("etag-config.json");
       fs.writeFileSync(incompletePath, contents);
       return true;
     } };
-    const { gets, progress } = await downloadFrom({ "model.safetensors": contents }, undefined, { source });
+    const { gets, progress } = await downloadFrom({ "config.json": contents, "unused.gguf": contents }, undefined, { source, oid });
 
     expect(gets).toHaveLength(0);
-    expect(new Uint8Array(fs.readFileSync(blobPath("model.safetensors")))).toEqual(contents);
+    expect(new Uint8Array(fs.readFileSync(blobPath("config.json")))).toEqual(contents);
     expect(progress.at(-1)).toBe(1);
   });
 
   test("downloads a file from HuggingFace when the source tried first declines it", async () => {
-    const { gets } = await downloadFrom({ "model.safetensors": contents }, undefined, { source: { name: "elsewhere", fetch: async () => false } });
+    const source = { name: "elsewhere", fetch: mock(async () => false) };
+    const { gets } = await downloadFrom({ "model.safetensors": contents }, undefined, { source, oid: "b".repeat(40) });
 
+    expect(source.fetch).toHaveBeenCalledTimes(1);
     expect(gets).toHaveLength(1);
     expect(new Uint8Array(fs.readFileSync(blobPath("model.safetensors")))).toEqual(contents);
+  });
+
+  test("downloads files without a trustworthy digest directly from Hugging Face", async () => {
+    const source = { name: "elsewhere", fetch: mock(async () => false) };
+    const { gets } = await downloadFrom({ "config.json": contents }, undefined, { source });
+    expect(source.fetch).not.toHaveBeenCalled();
+    expect(gets.map(({ file }) => file)).toEqual(["config.json"]);
   });
 });
 
