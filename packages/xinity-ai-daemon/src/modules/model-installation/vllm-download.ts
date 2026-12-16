@@ -3,6 +3,7 @@ import { rootLogger } from "../../logger";
 import { mkdir, open, readdir, readFile, rename, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { buildRules, selectFiles } from "./file-filter";
+import { blobSize, matchesModelFile } from "./model-file-integrity";
 import { modelFileManifest, type HfTreeEntry, type IdentifiedModelFile, type ModelFile } from "./model-file-manifest";
 import { ensureCacheSpace, getDirSize } from "./cache-eviction";
 
@@ -67,7 +68,7 @@ export async function downloadModel(
     "Starting model download",
   );
 
-  if (totalBytes === 0) {
+  if (files.length === 0) {
     await onProgress(1);
     return;
   }
@@ -89,15 +90,15 @@ export async function downloadModel(
 
   for (const file of files) {
     let streamedBytes = 0;
-    const etag = await downloadFileToCache(file, blobsDir, { stallMs, source }, (bytes) => {
-      streamedBytes += bytes;
+    await downloadFileToCache(file, blobsDir, snapshotDir, { stallMs, source }, async (bytes) => {
+      // Retries can start over. Only report completion after verification and linking.
+      if (bytes <= streamedBytes || bytes >= file.size) return;
+      streamedBytes = bytes;
       return onProgress((completedBytes + streamedBytes) / totalBytes);
     });
 
-    await linkSnapshot(snapshotDir, file.path, path.join(blobsDir, etag));
-
     completedBytes += file.size;
-    await onProgress(completedBytes / totalBytes);
+    if (completedBytes < totalBytes) await onProgress(completedBytes / totalBytes);
   }
 
   if (revision === undefined) {
@@ -105,6 +106,7 @@ export async function downloadModel(
     await mkdir(refsDir, { recursive: true });
     await writeFile(path.join(refsDir, "main"), commitHash);
   }
+  await onProgress(1);
   log.info({ model }, "Model download complete");
 }
 
@@ -149,13 +151,29 @@ async function listRepoFiles(model: string, stallMs: number, revision?: string):
   };
 }
 
+// Installations may share a cache key and hence the same .incomplete file. Each waiter
+// rechecks the blob against its own manifest, even when the previous writer failed.
+const blobWrites = new Map<string, Promise<void>>();
+
+async function withBlobLock(blobPath: string, write: () => Promise<void>): Promise<void> {
+  const previous = blobWrites.get(blobPath) ?? Promise.resolve();
+  const current = previous.then(write, write);
+  blobWrites.set(blobPath, current);
+  try {
+    await current;
+  } finally {
+    if (blobWrites.get(blobPath) === current) blobWrites.delete(blobPath);
+  }
+}
+
 async function downloadFileToCache(
   file: ModelFile,
   blobsDir: string,
+  snapshotDir: string,
   { stallMs, source }: { stallMs: number; source?: FileSource },
   onBytes: (bytes: number) => Promise<void>,
-): Promise<string> {
-  const { repository: model, revision, path: filePath, size: expectedSize } = file;
+): Promise<void> {
+  const { repository: model, revision, path: filePath } = file;
   const resolveUrl = hfUrl(`/${model}/resolve/${revision}/${filePath}`);
 
   // Resolve etag (blob filename) via HEAD, preferring x-linked-etag
@@ -164,33 +182,60 @@ async function downloadFileToCache(
   if (!rawEtag) throw new Error(`No etag returned for ${filePath}`);
 
   const etag = cleanEtag(rawEtag);
+  if (!etag || etag === "." || etag === ".." || /[\\/:]/.test(etag) || etag.endsWith(".incomplete")) {
+    throw new Error(`Invalid cache key for ${filePath}`);
+  }
   const blobPath = path.join(blobsDir, etag);
+  await withBlobLock(blobPath, async () => {
+    await ensureBlob(file, blobPath, resolveUrl, { etag, stallMs, source, onBytes });
+    await linkSnapshot(snapshotDir, filePath, blobPath);
+  });
+}
 
-  if (await Bun.file(blobPath).exists()) return etag;
+async function ensureBlob(
+  file: ModelFile,
+  blobPath: string,
+  resolveUrl: string,
+  { etag, stallMs, source, onBytes }: { etag: string; stallMs: number; source?: FileSource; onBytes: FileRequest["onBytes"] },
+): Promise<void> {
+  const { repository: model, path: filePath, size: expectedSize } = file;
+  if (await blobSize(blobPath) !== undefined) {
+    if (await matchesModelFile(blobPath, file)) return;
+    log.warn({ model, filePath }, "Discarding corrupt cached model file");
+    await unlink(blobPath);
+  }
 
   const incompletePath = `${blobPath}.incomplete`;
-  if (source && file.digest !== null && (await source.fetch({ file, etag, incompletePath, stallMs, onBytes }))) {
+  const promote = async () => {
+    if (!(await matchesModelFile(incompletePath, file))) {
+      await unlink(incompletePath);
+      return false;
+    }
     await rename(incompletePath, blobPath);
-    return etag;
-  }
-  let attemptsWithoutBytes = 0;
+    return true;
+  };
 
+  if (await blobSize(incompletePath) === expectedSize && await promote()) return;
+  if (source && file.digest !== null && (await source.fetch({ file, etag, incompletePath, stallMs, onBytes }))) {
+    if (await promote()) return;
+    log.warn({ model, filePath, peer: source.name }, "Peer file failed verification, downloading from Hugging Face");
+  }
+
+  let attemptsWithoutBytes = 0;
+  let verificationFailures = 0;
   for (;;) {
     const existingBytes = await getFileSize(incompletePath);
-    if (existingBytes > 0 && existingBytes === expectedSize) {
-      await rename(incompletePath, blobPath);
-      return etag;
-    }
-
     const outcome = await streamResumed(incompletePath, stallMs, onBytes, (fromByte, signal) => fetchBlobFrom(resolveUrl, fromByte, signal));
     if (outcome instanceof Response) {
       throw new Error(`No response body for ${filePath}`);
     }
-    // A server that closes the connection early ends the body like a complete one, so only the size tells them apart.
-    const bytes = await getFileSize(incompletePath);
-    if (outcome === "written" && bytes === expectedSize) {
-      await rename(incompletePath, blobPath);
-      return etag;
+    // Short reads can resume. A complete but corrupt file needs a clean retry.
+    const bytes = await blobSize(incompletePath) ?? 0;
+    if (bytes >= expectedSize && (bytes > 0 || outcome === "written")) {
+      if (await promote()) return;
+      if (++verificationFailures >= 2) throw new Error(`Model file ${filePath} failed verification twice`);
+      log.warn({ model, filePath }, "Model file failed verification, retrying from scratch");
+      continue;
     }
     attemptsWithoutBytes = bytes > existingBytes ? 0 : attemptsWithoutBytes + 1;
     if (attemptsWithoutBytes >= ATTEMPTS_WITHOUT_PROGRESS) {
@@ -202,7 +247,7 @@ async function downloadFileToCache(
 
 export type FileRequest = { file: IdentifiedModelFile; etag: string; incompletePath: string; stallMs: number; onBytes: (bytes: number) => Promise<void> };
 
-// Tried for identified files before HuggingFace. It either leaves the whole file in incompletePath and says so, or declines.
+// True means the source finished writing. The downloader verifies the bytes before promotion.
 export type FileSource = { name: string; fetch: (request: FileRequest) => Promise<boolean> };
 
 const ATTEMPTS_WITHOUT_PROGRESS = 5;
@@ -269,9 +314,12 @@ export async function streamResumed(
     if (!response.ok || !response.body) {
       return response;
     }
-    return await streamToFile(incompletePath, response.body, existingBytes > 0 && response.status === 206, stall, (bytes) => {
+    const append = existingBytes > 0 && response.status === 206;
+    let written = append ? existingBytes : 0;
+    return await streamToFile(incompletePath, response.body, append, stall, (bytes) => {
       stall.reset();
-      return onBytes(bytes);
+      written += bytes;
+      return onBytes(written);
     });
   } catch (err) {
     if (stall.signal.aborted) {
@@ -308,7 +356,7 @@ async function streamToFile(
         return stall.signal.aborted ? "interrupted" : "written";
       }
       const buf = read.value instanceof Uint8Array ? read.value : new Uint8Array(read.value);
-      await file.write(buf);
+      await file.writeFile(buf);
       await onBytes(buf.byteLength);
     }
   } finally {

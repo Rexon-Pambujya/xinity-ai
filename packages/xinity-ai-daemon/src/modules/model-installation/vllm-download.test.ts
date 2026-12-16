@@ -230,6 +230,9 @@ describe("downloadModel resume edge cases", () => {
   const blobPath = (file: string) => path.join(blobsDir, `etag-${file}`);
   const incompletePath = (file: string) => `${blobPath(file)}.incomplete`;
   const contents = new TextEncoder().encode("0123456789");
+  const gitOid = "ad471007bd7f5983d273b9584e5629230150fd54";
+  const lfsOid = "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882";
+  const corrupt = new TextEncoder().encode("9876543210");
 
   beforeEach(() => {
     fs.mkdirSync(blobsDir, { recursive: true });
@@ -243,7 +246,9 @@ describe("downloadModel resume edge cases", () => {
   async function downloadFrom(
     files: Record<string, Uint8Array>,
     respond: (file: string, attempt: number, init?: RequestInit) => Response | Promise<Response> | undefined = () => undefined,
-    { stallMs, source, oid }: { stallMs?: number; source?: FileSource; oid?: string } = {},
+    { stallMs, source, oid, lfs, installs = 1, etag }: {
+      stallMs?: number; source?: FileSource; oid?: string; lfs?: string; installs?: number; etag?: string;
+    } = {},
   ) {
     const gets: { file: string; headers: RequestInit["headers"] }[] = [];
     const progress: number[] = [];
@@ -255,14 +260,16 @@ describe("downloadModel resume edge cases", () => {
         return Response.json({ sha: commitHash });
       }
       if (url === `https://huggingface.co/api/models/${model}/tree/${commitHash}?recursive=true`) {
-        return Response.json(Object.entries(files).map(([file, bytes]) => ({ type: "file", path: file, size: bytes.byteLength, oid })));
+        return Response.json(Object.entries(files).map(([file, bytes]) => ({
+          type: "file", path: file, size: bytes.byteLength, oid, lfs: lfs && { oid: lfs, size: bytes.byteLength },
+        })));
       }
       const file = url.startsWith(resolvePrefix) ? url.slice(resolvePrefix.length) : undefined;
       if (file === undefined || !(file in files)) {
         throw new Error(`Unexpected fetch: ${url}`);
       }
       if (init?.method === "HEAD") {
-        return new Response(null, { headers: { etag: `"etag-${file}"` } });
+        return new Response(null, { headers: { etag: etag ?? `"etag-${file}"` } });
       }
       gets.push({ file, headers: init?.headers ?? {} });
       const attempt = gets.filter((g) => g.file === file).length;
@@ -270,9 +277,9 @@ describe("downloadModel resume edge cases", () => {
     }) as typeof fetch);
 
     try {
-      await downloadModel(model, async (value) => {
+      await Promise.all(Array.from({ length: installs }, () => downloadModel(model, async (value) => {
         progress.push(value);
-      }, [], { stallMs, source });
+      }, [], { stallMs, source })));
     } finally {
       fetchSpy.mockRestore();
     }
@@ -303,14 +310,91 @@ describe("downloadModel resume edge cases", () => {
     expect(progress.at(-1)).toBe(1);
   });
 
+  test("verifies and links an empty Git blob even when the entire snapshot is empty", async () => {
+    const oid = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+    const { gets, progress } = await downloadFrom({ "empty.txt": new Uint8Array(0) }, undefined, { oid });
+    expect(gets).toHaveLength(1);
+    expect(fs.statSync(path.join(blobsDir, "..", "snapshots", commitHash, "empty.txt")).size).toBe(0);
+    expect(progress).toEqual([1]);
+  });
+
   test("moves an .incomplete file that is already full size into place without fetching it", async () => {
     fs.writeFileSync(incompletePath("model.safetensors"), contents);
 
-    const { gets, progress } = await downloadFrom({ "model.safetensors": contents });
+    const { gets, progress } = await downloadFrom({ "model.safetensors": contents }, undefined, { lfs: lfsOid });
 
     expect(gets).toHaveLength(0);
     expect(new Uint8Array(fs.readFileSync(blobPath("model.safetensors")))).toEqual(contents);
     expect(progress.at(-1)).toBe(1);
+  });
+
+  test("replaces corrupt cached and full-size partial blobs and reuses the repaired file", async () => {
+    fs.writeFileSync(blobPath("config.json"), corrupt);
+    fs.writeFileSync(incompletePath("config.json"), corrupt);
+    const install = () => downloadFrom({ "config.json": contents }, undefined, { oid: gitOid });
+    const { gets } = await install();
+    expect(gets).toHaveLength(1);
+    expect(gets[0]?.headers).not.toHaveProperty("Range");
+    expect(new Uint8Array(fs.readFileSync(blobPath("config.json")))).toEqual(contents);
+    expect((await install()).gets).toHaveLength(0);
+  });
+
+  test("rejects cache keys that target another file or a partial download", async () => {
+    for (const etag of ["../other", "..\\other", "other.incomplete"]) {
+      await expect(downloadFrom({ "config.json": contents }, undefined, { oid: gitOid, etag })).rejects.toThrow("Invalid cache key");
+    }
+  });
+
+  test("refuses a symlink in place of a partial blob without modifying its target", async () => {
+    const target = path.join(testCacheDir, "other");
+    fs.writeFileSync(target, "keep");
+    fs.symlinkSync(target, incompletePath("config.json"));
+    await expect(downloadFrom({ "config.json": contents }, undefined, { oid: gitOid })).rejects.toThrow("regular model blob");
+    expect(fs.readFileSync(target, "utf8")).toBe("keep");
+  });
+
+  test("checks the entire resumed file and retries a bad prefix from byte zero", async () => {
+    fs.writeFileSync(incompletePath("model.safetensors"), corrupt.subarray(0, 4));
+    const { gets, progress } = await downloadFrom({ "model.safetensors": contents }, (_file, attempt) =>
+      attempt === 1 ? new Response(contents.subarray(4), { status: 206 }) : undefined, { lfs: lfsOid });
+    expect(gets.map(g => new Headers(g.headers).get("range"))).toEqual(["bytes=4-", null]);
+    expect(new Uint8Array(fs.readFileSync(blobPath("model.safetensors")))).toEqual(contents);
+    expect(progress.filter(value => value >= 1)).toEqual([1]);
+  });
+
+  test("rejects repeated equal-size corruption without publishing a blob, snapshot link or ref", async () => {
+    const respond = mock(() => new Response(corrupt));
+    await expect(downloadFrom({ "model.safetensors": contents }, respond, { lfs: lfsOid })).rejects.toThrow("failed verification");
+    expect(respond).toHaveBeenCalledTimes(2);
+    expect(fs.existsSync(incompletePath("model.safetensors"))).toBe(false);
+    expect(fs.existsSync(blobPath("model.safetensors"))).toBe(false);
+    expect(fs.readdirSync(path.join(blobsDir, "..", "snapshots", commitHash))).toEqual([]);
+    expect(fs.existsSync(path.join(blobsDir, "..", "refs", "main"))).toBe(false);
+    expect((await downloadFrom({ "model.safetensors": contents }, undefined, { lfs: lfsOid })).gets).toHaveLength(1);
+  });
+
+  test("concurrent installs of the same blob share one transfer and both finish", async () => {
+    const { gets, progress } = await downloadFrom({ "config.json": contents }, async () => {
+      await Bun.sleep(20);
+      return new Response(contents);
+    }, { oid: gitOid, installs: 2 });
+    expect(gets).toHaveLength(1);
+    expect(progress.filter(value => value === 1)).toHaveLength(2);
+    expect(new Uint8Array(fs.readFileSync(path.join(blobsDir, "..", "snapshots", commitHash, "config.json")))).toEqual(contents);
+  });
+
+  test("discards a corrupt, truncated or oversized peer copy before fetching from the Hub", async () => {
+    for (const [index, bytes] of [corrupt, contents.subarray(0, 4), new Uint8Array(11)].entries()) {
+      const file = `config-${index}.json`;
+      const source: FileSource = { name: "peer", fetch: async ({ incompletePath }) => {
+        fs.writeFileSync(incompletePath, bytes);
+        return true;
+      } };
+      const { gets } = await downloadFrom({ [file]: contents }, undefined, { oid: gitOid, source });
+      expect(gets).toHaveLength(1);
+      expect(gets[0]?.headers).not.toHaveProperty("Range");
+      expect(new Uint8Array(fs.readFileSync(blobPath(file)))).toEqual(contents);
+    }
   });
 
   const hangingAfter = (bytes: Uint8Array) => new Response(new ReadableStream({ start: (controller) => controller.enqueue(bytes) }));
@@ -319,7 +403,7 @@ describe("downloadModel resume edge cases", () => {
     const { gets, progress } = await downloadFrom(
       { "model.safetensors": contents },
       (_file, attempt) => (attempt === 1 ? hangingAfter(contents.subarray(0, 4)) : new Response(contents.subarray(4), { status: 206 })),
-      { stallMs: 50 },
+      { stallMs: 50, lfs: lfsOid },
     );
 
     expect(gets).toHaveLength(2);
@@ -403,7 +487,7 @@ describe("downloadModel resume edge cases", () => {
     expect(progress.at(-1)).toBe(1);
   });
   test("passes only selected manifest files to the source and keeps the cache ETag separate", async () => {
-    const oid = "b".repeat(40);
+    const oid = gitOid;
     const source: FileSource = { name: "elsewhere", fetch: async ({ file, etag, incompletePath }) => {
       expect(file).toEqual({
         repository: model, revision: commitHash, path: "config.json", size: contents.byteLength,
@@ -422,7 +506,7 @@ describe("downloadModel resume edge cases", () => {
 
   test("downloads a file from HuggingFace when the source tried first declines it", async () => {
     const source = { name: "elsewhere", fetch: mock(async () => false) };
-    const { gets } = await downloadFrom({ "model.safetensors": contents }, undefined, { source, oid: "b".repeat(40) });
+    const { gets } = await downloadFrom({ "model.safetensors": contents }, undefined, { source, lfs: lfsOid });
 
     expect(source.fetch).toHaveBeenCalledTimes(1);
     expect(gets).toHaveLength(1);

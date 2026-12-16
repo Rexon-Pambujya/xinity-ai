@@ -1,5 +1,5 @@
 import type { BunFile, Server } from "bun";
-import { stat, unlink } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import path from "node:path";
 import { createRequestVerifier, rdmaPathsOf, signRequest, type DesiredGroup } from "common-env";
 import { config } from "../../config";
@@ -7,7 +7,7 @@ import { rootLogger } from "../../logger";
 import { lastInterconnectCheck } from "../statekeeper";
 import type { SyncInstallation } from "../db-sync";
 import { resolveInstallationEntry } from "./catalog";
-import { cachedRepoDir, getFileSize, streamResumed, type FileRequest, type FileSource } from "./vllm-download";
+import { cachedRepoDir, streamResumed, type FileRequest, type FileSource } from "./vllm-download";
 
 const log = rootLogger.child({ name: "peer-share" });
 
@@ -145,13 +145,7 @@ async function copyFromPeer(
       return false;
     }
     if (outcome === "written") {
-      const sha256 = file.digestAlgorithm === "sha256" ? file.digest : undefined;
-      if (await matchesHash(incompletePath, sha256, file.size)) {
-        return true;
-      }
-      await unlink(incompletePath);
-      log.warn({ model, etag, peer: machine }, "File copied from the peer does not match its hash, downloading it instead");
-      return false;
+      return true;
     }
     const peerFile = outcome.status === 404 ? (await outcome.json().catch(() => undefined)) as PeerFileState | undefined : undefined;
     if (peerFile?.state !== "downloading") {
@@ -164,21 +158,6 @@ async function copyFromPeer(
     await Bun.sleep(Math.min(PEER_POLL_MS, stallMs / 4));
   }
   return false;
-}
-
-async function matchesHash(filePath: string, sha256: string | undefined, expectedSize: number): Promise<boolean> {
-  if ((await getFileSize(filePath)) !== expectedSize) {
-    return false;
-  }
-  // The listing gives a SHA-256 for the large files only, and the cache's file names are no hash of their content on every storage.
-  if (!sha256) {
-    return true;
-  }
-  const hasher = new Bun.CryptoHasher("sha256");
-  for await (const chunk of Bun.file(filePath).stream()) {
-    hasher.update(chunk);
-  }
-  return hasher.digest("hex") === sha256;
 }
 
 export function peerSourceFor(group: DesiredGroup | null | undefined): FileSource | undefined {

@@ -13,6 +13,7 @@ mock.module("../../logger", () => ({
 }));
 
 const { peerShareHandler, peerSourceFor } = await import("./peer-share");
+const { downloadModel } = await import("./vllm-download");
 
 const SECRET = "group-secret";
 const model = "nvidia/Qwen3.8-Flash-Next-NVFP4";
@@ -117,7 +118,8 @@ describe("peerSourceFor", () => {
     members: [],
   });
   const copyDir = path.join(testCacheDir, "copies");
-  const request = (etag: string, stallMs = 1000, sha256 = new Bun.CryptoHasher("sha256").update(contents).digest("hex")) => ({
+  const sha256 = new Bun.CryptoHasher("sha256").update(contents).digest("hex");
+  const request = (etag: string, stallMs = 1000) => ({
     file: {
       repository: model, revision: "a".repeat(40), path: "model.safetensors", size: contents.byteLength,
       digestAlgorithm: "sha256" as const, digest: sha256,
@@ -126,7 +128,7 @@ describe("peerSourceFor", () => {
   });
   const peerFile = (state: object) => Response.json(state, { status: 404 });
 
-  async function fetchFromPeer(answer: (attempt: number) => Response, etag: string, stallMs?: number, sha256?: string) {
+  async function fetchFromPeer(answer: (attempt: number) => Response, etag: string, stallMs?: number) {
     fs.mkdirSync(copyDir, { recursive: true });
     const calls: { url: string; headers: RequestInit["headers"] }[] = [];
     const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async (input, init) => {
@@ -134,7 +136,7 @@ describe("peerSourceFor", () => {
       return answer(calls.length);
     }) as typeof fetch);
     try {
-      const fetched = await peerSourceFor(group(1, leaderAddress))!.fetch(request(etag, stallMs, sha256));
+      const fetched = await peerSourceFor(group(1, leaderAddress))!.fetch(request(etag, stallMs));
       return { fetched, calls, path: request(etag).incompletePath };
     } finally {
       fetchSpy.mockRestore();
@@ -173,13 +175,31 @@ describe("peerSourceFor", () => {
     }
   });
 
-  test("checks a copy against the SHA-256 the listing gives, not the cache's name for the file, and discards one that does not match", async () => {
-    const sha256 = new Bun.CryptoHasher("sha256").update(contents).digest("hex");
+  test("uses the LFS digest for coupled transfers even when the cache key differs", async () => {
     const xetName = "3c653ee4bb017a72ca3b540a8a86828246dc45d6409bb2f89aa115a2f951bab7";
-    expect((await fetchFromPeer(() => new Response(contents), xetName, 1000, sha256)).fetched).toBe(true);
-
-    const { fetched, path: copied } = await fetchFromPeer(() => new Response(new TextEncoder().encode("9876543210")), "etag-broken", 1000, sha256);
-    expect(fetched).toBe(false);
-    expect(fs.existsSync(copied)).toBe(false);
+    const file = "model.safetensors";
+    const revision = "c".repeat(40);
+    const source = peerSourceFor(group(1, leaderAddress));
+    for (const valid of [true, false]) {
+      const etag = valid ? xetName : "d".repeat(64);
+      const peer = mock(() => new Response(valid ? contents : "9876543210"));
+      const hub = mock(() => new Response(contents));
+      const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async (input, init) => {
+        const url = String(input);
+        if (url.endsWith(`/api/models/${model}`)) return Response.json({ sha: revision });
+        if (url.includes("/tree/")) return Response.json([{ type: "file", path: file, lfs: { size: contents.length, oid: sha256 } }]);
+        if (init?.method === "HEAD") return new Response(null, { headers: { etag } });
+        if (url === `http://${leaderAddress}:29400/blobs/${model}/${etag}`) return peer();
+        return hub();
+      }) as typeof fetch);
+      try {
+        await downloadModel(model, async () => {}, [], { source });
+        expect(peer).toHaveBeenCalledTimes(1);
+        expect(hub).toHaveBeenCalledTimes(valid ? 0 : 1);
+        expect(new Uint8Array(fs.readFileSync(path.join(blobs, etag)))).toEqual(contents);
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    }
   });
 });
