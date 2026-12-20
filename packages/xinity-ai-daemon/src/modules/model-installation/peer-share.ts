@@ -4,6 +4,7 @@ import path from "node:path";
 import { createRequestVerifier, rdmaPathsOf, signRequest, type DesiredGroup } from "common-env";
 import { config } from "../../config";
 import { rootLogger } from "../../logger";
+import { createMeshRequestVerifier } from "../mesh-request-auth";
 import { lastInterconnectCheck } from "../statekeeper";
 import type { SyncInstallation } from "../db-sync";
 import { cachedBlobState } from "./cached-blob-check";
@@ -41,36 +42,74 @@ function rangeResponse(file: BunFile, size: number, range: string | null): Respo
   });
 }
 
+type BlobRequest = { model: string; cacheKey: string; digest: string };
+
+function blobRequestOf(req: Request): { url: URL; blob: BlobRequest } | Response {
+  const url = URL.parse(req.url);
+  if (!url) {
+    return new Response("Bad Request", { status: 400 });
+  }
+  const match = req.method === "GET" ? BLOB_PATH.exec(url.pathname) : null;
+  if (!match) {
+    return new Response("Not found", { status: 404 });
+  }
+  return { url, blob: { model: match[1]!, cacheKey: match[2]!, digest: match[3]! } };
+}
+
+// Any file in the cache is shared, from any revision, but only once its content matches the digest.
+async function serveCachedBlob({ model, cacheKey, digest }: BlobRequest, range: string | null): Promise<Response> {
+  const blob = path.join(cachedRepoDir(model), "blobs", cacheKey);
+  const cached = await cachedBlobState(blob, digest);
+  if (cached.state === "verified") {
+    return rangeResponse(Bun.file(blob), cached.size, range);
+  }
+  if (cached.state === "verifying") {
+    return Response.json(cached satisfies PeerFileState, { status: 404 });
+  }
+  const bytes = await fileSize(`${blob}.incomplete`);
+  const state: PeerFileState = bytes === undefined ? { state: "absent" } : { state: "downloading", bytes };
+  return Response.json(state, { status: 404 });
+}
+
+/** Serves the members of this node's groups, which prove they hold the stack's secret. */
 export function peerShareHandler(secret: () => string): (req: Request) => Promise<Response> {
   const verify = createRequestVerifier();
   return async (req) => {
-    const url = URL.parse(req.url);
-    if (!url) {
-      return new Response("Bad Request", { status: 400 });
+    const parsed = blobRequestOf(req);
+    if (parsed instanceof Response) {
+      return parsed;
     }
-    const match = req.method === "GET" ? BLOB_PATH.exec(url.pathname) : null;
-    if (!match) {
-      return new Response("Not found", { status: 404 });
-    }
-    const verdict = verify(secret(), req.headers.get("authorization"), { method: req.method, path: url.pathname });
+    const verdict = verify(secret(), req.headers.get("authorization"), { method: req.method, path: parsed.url.pathname });
     if (!verdict.ok) {
       return new Response(`Unauthorized: ${verdict.reason}`, { status: 401 });
     }
-    const model = match[1]!;
-    const cacheKey = match[2]!;
-    const digest = match[3]!;
-    // Any file in the cache is shared, from any revision, but only once its content matches the digest.
-    const blob = path.join(cachedRepoDir(model), "blobs", cacheKey);
-    const cached = await cachedBlobState(blob, digest);
-    if (cached.state === "verified") {
-      return rangeResponse(Bun.file(blob), cached.size, req.headers.get("range"));
+    return serveCachedBlob(parsed.blob, req.headers.get("range"));
+  };
+}
+
+export type MeshShareOptions = {
+  selfId: string;
+  /** The key the tether currently lists for a mesh member, or nothing for a node that is not one. */
+  publicKeyOf: (nodeId: string) => string | undefined;
+  isShareable: (model: string) => Promise<boolean>;
+};
+
+/** Serves the other mesh members, which sign with their own node keys, files of shareable repositories only. */
+export function meshShareHandler({ selfId, publicKeyOf, isShareable }: MeshShareOptions): (req: Request) => Promise<Response> {
+  const verify = createMeshRequestVerifier(selfId, publicKeyOf);
+  return async (req) => {
+    const parsed = blobRequestOf(req);
+    if (parsed instanceof Response) {
+      return parsed;
     }
-    if (cached.state === "verifying") {
-      return Response.json(cached satisfies PeerFileState, { status: 404 });
+    const verdict = verify(req.headers.get("authorization"), { method: req.method, path: parsed.url.pathname });
+    if (!verdict.ok) {
+      return new Response(`Unauthorized: ${verdict.reason}`, { status: 401 });
     }
-    const bytes = await fileSize(`${blob}.incomplete`);
-    const state: PeerFileState = bytes === undefined ? { state: "absent" } : { state: "downloading", bytes };
-    return Response.json(state, { status: 404 });
+    if (!(await isShareable(parsed.blob.model))) {
+      return new Response("Not shared on the mesh", { status: 403 });
+    }
+    return serveCachedBlob(parsed.blob, req.headers.get("range"));
   };
 }
 

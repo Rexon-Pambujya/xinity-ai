@@ -5,6 +5,8 @@ import { inSubnet, type MeshEndpoint, type MeshHealth, type MeshPeer } from "com
 import { config } from "../config";
 import { rootLogger } from "../logger";
 import { probeAnswerer, probePeer } from "./mesh-probe";
+import { meshShareHandler } from "./model-installation/peer-share";
+import { isPublicUngatedRepository } from "./model-installation/repository-access";
 import { signPayloadAsNode } from "./statekeeper";
 import { reportMesh } from "./tether-client";
 
@@ -52,6 +54,22 @@ function setPeers(next: MeshPeer[]): void {
   peers = next;
 }
 
+// One port for everything the members ask each other, so operators open a single port on the mesh network.
+export function meshRequestHandler(nodeId: string, sign: (payload: string) => Promise<string>): (req: Request) => Promise<Response> {
+  const answerProbe = probeAnswerer(nodeId, sign);
+  const shareFiles = meshShareHandler({
+    selfId: nodeId,
+    publicKeyOf: (peerId) => peers.find((peer) => peer.nodeId === peerId)?.publicKey,
+    isShareable: isPublicUngatedRepository,
+  });
+  return async (req) => {
+    if (!URL.parse(req.url)?.pathname.startsWith("/blobs/")) {
+      return answerProbe(req);
+    }
+    return config.mesh?.modelSharing ? shareFiles(req) : new Response("Not found", { status: 404 });
+  };
+}
+
 function listenFor(nodeId: string, endpoint: MeshEndpoint | null): void {
   if (Bun.deepEquals(endpoint, listener?.endpoint ?? null)) {
     return;
@@ -62,9 +80,9 @@ function listenFor(nodeId: string, endpoint: MeshEndpoint | null): void {
     return;
   }
   try {
-    const server = Bun.serve({ hostname: endpoint.address, port: endpoint.probePort, fetch: probeAnswerer(nodeId, signPayloadAsNode) });
+    const server = Bun.serve({ hostname: endpoint.address, port: endpoint.probePort, fetch: meshRequestHandler(nodeId, signPayloadAsNode) });
     listener = { endpoint, server };
-    log.info(endpoint, "Answering mesh probes");
+    log.info({ ...endpoint, modelSharing: config.mesh?.modelSharing ?? false }, "Answering mesh probes");
   } catch (err) {
     log.error({ err, ...endpoint }, "Cannot answer mesh probes");
   }

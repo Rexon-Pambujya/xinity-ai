@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   catalogGroup,
+  configBool,
   configInt,
   configNumber,
   defineConfig,
@@ -53,7 +54,7 @@ const node = defineGroup<Node>({
   },
 });
 
-type Mesh = { network: string; probePort: number };
+type Mesh = { network: string; probePort: number; modelSharing: boolean };
 
 const INTERFACE_NAME = /^[A-Za-z0-9_.@-]{1,15}$/;
 const CIDR_MISSING_ITS_PREFIX = /^[\d.]+$/;
@@ -72,6 +73,8 @@ const mesh = defineGroup<Mesh>({
       .meta(warning(MESH_TRAFFIC_WARNING))),
     probePort: env("MESH_PROBE_PORT", configInt(z.int().min(1).max(65535)).default(DEFAULT_MESH_PROBE_PORT)
       .describe("Port this node answers other mesh members on, bound to its address on the mesh network").meta(expert())),
+    modelSharing: env("MESH_MODEL_SHARING", configBool().default(false)
+      .describe("Share verified model files from public, ungated Hugging Face repositories with the other mesh members, on the mesh port. Requests are signed with each node's key, but the files travel unencrypted")),
   },
 });
 

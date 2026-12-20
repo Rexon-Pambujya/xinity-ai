@@ -131,6 +131,7 @@ Off unless `MESH_NETWORK` is set.
 |---|---|---|
 | `MESH_NETWORK` | (required) | Private network this node joins the mesh on, as an interface name (e.g. tailscale0) or an IPv4 CIDR (e.g. 100.64.0.0/10). Unset keeps the node out of the mesh. |
 | `MESH_PROBE_PORT` | `29401` | Port this node answers other mesh members on, bound to its address on the mesh network. |
+| `MESH_MODEL_SHARING` | `false` | Share verified model files from public, ungated Hugging Face repositories with the other mesh members, on the mesh port. Requests are signed with each node's key, but the files travel unencrypted. |
 
 ### Model catalog
 

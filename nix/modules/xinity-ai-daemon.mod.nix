@@ -111,6 +111,12 @@
           description = "Port this node answers other mesh members on, bound to its address on the mesh network. Only used when meshNetwork is set.";
         };
 
+        meshModelSharing = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = "Share verified model files from public, ungated Hugging Face repositories with the other mesh members, on meshProbePort. Requests are signed with each node's key, but the files travel unencrypted. Only used when meshNetwork is set.";
+        };
+
         meshOpenFirewall = lib.mkOption {
           type = lib.types.bool;
           default = false;
@@ -332,6 +338,7 @@
           // lib.optionalAttrs (cfg.meshNetwork != null) {
             MESH_NETWORK = cfg.meshNetwork;
             MESH_PROBE_PORT = toString cfg.meshProbePort;
+            MESH_MODEL_SHARING = lib.boolToString cfg.meshModelSharing;
           }
           // lib.optionalAttrs (cfg.vllmPath != null) {
             VLLM_PATH = cfg.vllmPath;

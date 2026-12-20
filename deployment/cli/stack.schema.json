@@ -562,6 +562,11 @@
               "description": "Port this node answers other mesh members on, bound to its address on the mesh network.",
               "default": "29401"
             },
+            "MESH_MODEL_SHARING": {
+              "type": "string",
+              "description": "Share verified model files from public, ungated Hugging Face repositories with the other mesh members, on the mesh port. Requests are signed with each node's key, but the files travel unencrypted.",
+              "default": "false"
+            },
             "INFOSERVER_CACHE_TTL_MS": {
               "type": "string",
               "description": "How long the local catalog snapshot is trusted before a conditional re-fetch (ms). A refresh costs one 304 when nothing changed, so the ceiling on how stale a new entry can be is what this trades against.",
@@ -1200,6 +1205,11 @@
                 "description": "Port this node answers other mesh members on, bound to its address on the mesh network.",
                 "default": "29401"
               },
+              "MESH_MODEL_SHARING": {
+                "type": "string",
+                "description": "Share verified model files from public, ungated Hugging Face repositories with the other mesh members, on the mesh port. Requests are signed with each node's key, but the files travel unencrypted.",
+                "default": "false"
+              },
               "METRICS_SAMPLE_INTERVAL_MS": {
                 "type": "string",
                 "description": "GPU telemetry sampling interval in milliseconds.",
@@ -1388,6 +1398,11 @@
                 "type": "string",
                 "description": "Port this node answers other mesh members on, bound to its address on the mesh network.",
                 "default": "29401"
+              },
+              "MESH_MODEL_SHARING": {
+                "type": "string",
+                "description": "Share verified model files from public, ungated Hugging Face repositories with the other mesh members, on the mesh port. Requests are signed with each node's key, but the files travel unencrypted.",
+                "default": "false"
               },
               "INFOSERVER_CACHE_TTL_MS": {
                 "type": "string",

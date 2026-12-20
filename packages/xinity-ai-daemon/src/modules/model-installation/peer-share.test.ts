@@ -2,7 +2,7 @@ import { describe, test, expect, mock, beforeAll, afterAll, spyOn } from "bun:te
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { signRequest } from "common-env";
+import { generateNodeKeypair, signAsNode, signRequest } from "common-env";
 import { mockDaemonConfig } from "../../mock-config";
 
 const testCacheDir = path.join(os.tmpdir(), `peer-share-test-${Date.now()}`);
@@ -12,7 +12,8 @@ mock.module("../../logger", () => ({
   rootLogger: { child: () => ({ info: () => {}, warn: () => {}, error: () => {}, debug: () => {} }) },
 }));
 
-const { peerShareHandler, peerSourceFor } = await import("./peer-share");
+const { meshShareHandler, peerShareHandler, peerSourceFor } = await import("./peer-share");
+const { signMeshRequest } = await import("../mesh-request-auth");
 const { downloadModel } = await import("./vllm-download");
 
 const SECRET = "group-secret";
@@ -141,6 +142,76 @@ describe("peerShareHandler", () => {
     } finally {
       await server.stop(true);
     }
+  });
+});
+
+describe("meshShareHandler", () => {
+  const SERVER = "00000000-0000-4000-8000-000000000002";
+  const MEMBER = "00000000-0000-4000-8000-000000000001";
+  const member = generateNodeKeypair();
+  const shareable = new Set([model]);
+  const asked: string[] = [];
+  const handleMesh = meshShareHandler({
+    selfId: SERVER,
+    publicKeyOf: (nodeId) => (nodeId === MEMBER ? member.publicKey : undefined),
+    isShareable: async (repository) => {
+      asked.push(repository);
+      return shareable.has(repository);
+    },
+  });
+
+  async function meshGet(blobPath: string, from = MEMBER, keys = member): Promise<Response> {
+    const authorization = await signMeshRequest(async (payload) => signAsNode(keys.privateKeyPem, payload), from, SERVER, { method: "GET", path: blobPath });
+    return handleMesh(new Request(`http://10.0.0.2:29401${blobPath}`, { headers: { authorization } }));
+  }
+
+  test("serves a verified file to a mesh member, whole or from where a copy left off", async () => {
+    const whole = await meshGet(finishedPath);
+    expect(whole.status).toBe(200);
+    expect(new Uint8Array(await whole.arrayBuffer())).toEqual(contents);
+
+    const authorization = await signMeshRequest(async (payload) => signAsNode(member.privateKeyPem, payload), MEMBER, SERVER, { method: "GET", path: finishedPath });
+    const resumed = await handleMesh(new Request(`http://10.0.0.2:29401${finishedPath}`, { headers: { authorization, range: "bytes=4-" } }));
+    expect(resumed.status).toBe(206);
+    expect(new Uint8Array(await resumed.arrayBuffer())).toEqual(contents.subarray(4));
+  });
+
+  test("refuses a node that is not a member, a member's replayed request, and the stack secret alone", async () => {
+    const stranger = "00000000-0000-4000-8000-000000000009";
+    expect((await meshGet(finishedPath, stranger, generateNodeKeypair())).status).toBe(401);
+    expect((await meshGet(finishedPath, MEMBER, generateNodeKeypair())).status).toBe(401);
+
+    const authorization = await signMeshRequest(async (payload) => signAsNode(member.privateKeyPem, payload), MEMBER, SERVER, { method: "GET", path: finishedPath });
+    const once = () => handleMesh(new Request(`http://10.0.0.2:29401${finishedPath}`, { headers: { authorization } }));
+    expect((await once()).status).toBe(200);
+    expect((await once()).status).toBe(401);
+
+    const withSecret = signRequest(SECRET, { method: "GET", path: finishedPath });
+    expect((await handleMesh(new Request(`http://10.0.0.2:29401${finishedPath}`, { headers: { authorization: withSecret } }))).status).toBe(401);
+  });
+
+  test("refuses files of a repository that is not shareable on the mesh, before looking at the cache", async () => {
+    const restricted = "acme/gated-model";
+    const restrictedBlobs = path.join(testCacheDir, "hub", "models--acme--gated-model", "blobs");
+    fs.mkdirSync(restrictedBlobs, { recursive: true });
+    fs.writeFileSync(path.join(restrictedBlobs, finished), contents);
+
+    const refused = await meshGet(`/blobs/${restricted}/${finished}/${sha256}`);
+    expect(refused.status).toBe(403);
+    expect(asked).toContain(restricted);
+  });
+
+  test("asks about a repository only for an authenticated request", async () => {
+    const before = asked.length;
+    await handleMesh(new Request(`http://10.0.0.2:29401${finishedPath}`));
+    expect(asked).toHaveLength(before);
+  });
+
+  test("leaves coupled members' requests to the stack secret, without the mesh's repository check", async () => {
+    const before = asked.length;
+    const restricted = `/blobs/acme/gated-model/${finished}/${sha256}`;
+    expect((await get(restricted)).status).toBe(200);
+    expect(asked).toHaveLength(before);
   });
 });
 
