@@ -5,7 +5,9 @@ import { inSubnet, type MeshEndpoint, type MeshHealth, type MeshPeer } from "com
 import { config } from "../config";
 import { rootLogger } from "../logger";
 import { probeAnswerer, probePeer } from "./mesh-probe";
-import { meshShareHandler } from "./model-installation/peer-share";
+import { signMeshRequest } from "./mesh-request-auth";
+import { MAX_QUERY_BYTES, type PeerTarget } from "./model-installation/peer-file-query";
+import { isShareRequestPath, meshShareHandler } from "./model-installation/peer-share";
 import { isPublicUngatedRepository } from "./model-installation/repository-access";
 import { signPayloadAsNode } from "./statekeeper";
 import { reportMesh } from "./tether-client";
@@ -16,6 +18,7 @@ const MESH_ROUND_MS = 25_000;
 const MISSES_BEFORE_LOST = 3;
 
 let peers: MeshPeer[] = [];
+let reachable = new Set<string>();
 let misses = new Map<string, number>();
 let listener: { endpoint: MeshEndpoint; server: Server<undefined> } | null = null;
 
@@ -63,7 +66,8 @@ export function meshRequestHandler(nodeId: string, sign: (payload: string) => Pr
     isShareable: isPublicUngatedRepository,
   });
   return async (req) => {
-    if (!URL.parse(req.url)?.pathname.startsWith("/blobs/")) {
+    const pathname = URL.parse(req.url)?.pathname;
+    if (!pathname || !isShareRequestPath(pathname)) {
       return answerProbe(req);
     }
     return config.mesh?.modelSharing ? shareFiles(req) : new Response("Not found", { status: 404 });
@@ -80,7 +84,7 @@ function listenFor(nodeId: string, endpoint: MeshEndpoint | null): void {
     return;
   }
   try {
-    const server = Bun.serve({ hostname: endpoint.address, port: endpoint.probePort, fetch: meshRequestHandler(nodeId, signPayloadAsNode) });
+    const server = Bun.serve({ hostname: endpoint.address, port: endpoint.probePort, maxRequestBodySize: MAX_QUERY_BYTES, fetch: meshRequestHandler(nodeId, signPayloadAsNode) });
     listener = { endpoint, server };
     log.info({ ...endpoint, modelSharing: config.mesh?.modelSharing ?? false }, "Answering mesh probes");
   } catch (err) {
@@ -100,14 +104,36 @@ async function probePeers(nodeId: string): Promise<string[]> {
   return [...misses].filter(([, missed]) => missed < MISSES_BEFORE_LOST).map(([peerId]) => peerId);
 }
 
+/** The members a node can ask for model files: those it reached on its last rounds, other than itself. */
+export function meshTargetsFrom(
+  nodeId: string,
+  members: readonly MeshPeer[],
+  reached: ReadonlySet<string>,
+  sign: (payload: string) => Promise<string>,
+): PeerTarget[] {
+  return members
+    .filter((peer) => peer.nodeId !== nodeId && reached.has(peer.nodeId))
+    .map((peer) => ({
+      name: peer.nodeId,
+      url: `http://${peer.address}:${peer.probePort}`,
+      authorize: (request) => signMeshRequest(sign, nodeId, peer.nodeId, request),
+    }));
+}
+
+/** Asking is part of model sharing, so a node that does not share asks nobody either. */
+export function meshFileTargets(nodeId: string): PeerTarget[] {
+  return config.mesh?.modelSharing ? meshTargetsFrom(nodeId, peers, reachable, signPayloadAsNode) : [];
+}
+
 export function startMesh(nodeId: string): () => void {
   let timer: Timer | undefined;
   let stopped = false;
   const round = async () => {
     const endpoint = meshEndpoint();
     listenFor(nodeId, endpoint);
-    const reachable = endpoint ? await probePeers(nodeId) : [];
-    const answer = await reportMesh({ nodeId, endpoint, reachable });
+    const reached = endpoint ? await probePeers(nodeId) : [];
+    reachable = new Set(reached);
+    const answer = await reportMesh({ nodeId, endpoint, reachable: reached });
     if (answer) {
       setPeers(answer.peers);
     }

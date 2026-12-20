@@ -13,7 +13,9 @@ export type CachedBlobState =
   | { state: "verifying"; bytes: number }
   | { state: "absent" };
 
-type FileVersion = { size: number; mtimeMs: number; ino: number };
+// Read as bigints: Windows file ids exceed 2^53, so as numbers two files next to each other can compare equal,
+// and two quick writes can share a millisecond.
+type FileVersion = { size: number; ino: bigint; mtimeNs: bigint; ctimeNs: bigint };
 type Check = FileVersion & { hashed: number; valid?: boolean; done: Promise<void> };
 
 const checks = new Map<string, Check>();
@@ -21,11 +23,12 @@ const checks = new Map<string, Check>();
 const keyOf = (blobPath: string, digest: string) => `${blobPath}\0${digest}`;
 
 async function regularFile(blobPath: string): Promise<FileVersion | undefined> {
-  const info = await lstat(blobPath).catch(() => undefined);
-  return info?.isFile() ? { size: info.size, mtimeMs: info.mtimeMs, ino: info.ino } : undefined;
+  const info = await lstat(blobPath, { bigint: true }).catch(() => undefined);
+  return info?.isFile() ? { size: Number(info.size), ino: info.ino, mtimeNs: info.mtimeNs, ctimeNs: info.ctimeNs } : undefined;
 }
 
-const sameVersion = (a: FileVersion | undefined, b: FileVersion) => a?.size === b.size && a.mtimeMs === b.mtimeMs && a.ino === b.ino;
+const sameVersion = (a: FileVersion | undefined, b: FileVersion) =>
+  a?.size === b.size && a.ino === b.ino && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 
 function startCheck(blobPath: string, digest: string, version: FileVersion): Check {
   const key = keyOf(blobPath, digest);
@@ -59,6 +62,24 @@ export async function cachedBlobState(blobPath: string, digest: string, waitMs =
   if (check.valid === undefined) await Promise.race([check.done, Bun.sleep(waitMs)]);
   if (check.valid === undefined) return { state: "verifying", bytes: check.hashed };
   return check.valid ? { state: "verified", size: check.size } : { state: "absent" };
+}
+
+export type KnownBlobState = "verified" | "unchecked" | "absent";
+
+/**
+ * What is already known about a file, without hashing it: answering which files a node holds must stay cheap,
+ * so the hash is left to the request that actually fetches the file.
+ */
+export async function knownBlobState(blobPath: string, digest: string, size: number): Promise<KnownBlobState> {
+  const version = digestAlgorithmOf(digest) ? await regularFile(blobPath) : undefined;
+  if (version?.size !== size) {
+    return "absent";
+  }
+  const check = checks.get(keyOf(blobPath, digest));
+  if (!check || !sameVersion(check, version) || check.valid === undefined) {
+    return "unchecked";
+  }
+  return check.valid ? "verified" : "absent";
 }
 
 /** The downloader has just hashed this file, so peers need not wait for it to be hashed again. */

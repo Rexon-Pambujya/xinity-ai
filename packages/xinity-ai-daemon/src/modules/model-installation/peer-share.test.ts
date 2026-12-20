@@ -14,6 +14,8 @@ mock.module("../../logger", () => ({
 
 const { meshShareHandler, peerShareHandler, peerSourceFor } = await import("./peer-share");
 const { signMeshRequest } = await import("../mesh-request-auth");
+const { havePathFor } = await import("./peer-file-query");
+const { rememberVerifiedBlob } = await import("./cached-blob-check");
 const { downloadModel } = await import("./vllm-download");
 
 const SECRET = "group-secret";
@@ -145,6 +147,68 @@ describe("peerShareHandler", () => {
   });
 });
 
+describe("asking which files a node has", () => {
+  const unchecked = "1".repeat(64);
+  const verifiedKey = "2".repeat(64);
+
+  function have(body: string, { signedBody = body, handler = handle }: { signedBody?: string; handler?: typeof handle } = {}) {
+    const signedPath = havePathFor(signedBody);
+    return handler(new Request(`http://192.168.100.1:29400${havePathFor(body)}`, {
+      method: "POST",
+      headers: { authorization: signRequest(SECRET, { method: "POST", path: signedPath }) },
+      body,
+    }));
+  }
+  const query = (files: { cacheKey: string; digest: string; size: number }[], repository = model) => JSON.stringify({ repository, files });
+
+  test("answers each file from what is on disk and already known, without hashing anything", async () => {
+    fs.writeFileSync(path.join(blobs, unchecked), "9876543210");
+    fs.writeFileSync(path.join(blobs, verifiedKey), contents);
+    await rememberVerifiedBlob(path.join(blobs, verifiedKey), sha256);
+
+    const res = await have(query([
+      { cacheKey: verifiedKey, digest: sha256, size: 10 },
+      // The wrong content goes unnoticed until the file is fetched, which is when it is hashed.
+      { cacheKey: unchecked, digest: sha256, size: 10 },
+      { cacheKey: partial, digest: sha256, size: 10 },
+      { cacheKey: "c".repeat(64), digest: sha256, size: 10 },
+      { cacheKey: verifiedKey, digest: sha256, size: 11 },
+    ]));
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ files: ["verified", "unverified", "downloading", "absent", "absent"] });
+    expect((await get(`/blobs/${model}/${unchecked}/${sha256}`)).status).toBe(404);
+  });
+
+  test("answers for any repository in the cache, and absent for one it never had", async () => {
+    const res = await have(query([{ cacheKey: finished, digest: sha256, size: 10 }], "nobody/nothing"));
+    expect(await res.json()).toEqual({ files: ["absent"] });
+  });
+
+  test("refuses a body other than the one that was signed, and an unsigned request", async () => {
+    const body = query([{ cacheKey: finished, digest: sha256, size: 10 }]);
+    const swapped = await handle(new Request(`http://192.168.100.1:29400${havePathFor(body)}`, {
+      method: "POST",
+      headers: { authorization: signRequest(SECRET, { method: "POST", path: havePathFor(body) }) },
+      body: query([{ cacheKey: verifiedKey, digest: sha256, size: 10 }]),
+    }));
+    expect(swapped.status).toBe(400);
+
+    expect((await handle(new Request(`http://192.168.100.1:29400${havePathFor(body)}`, { method: "POST", body }))).status).toBe(401);
+  });
+
+  test("refuses a query that is malformed, names a path outside the cache, or is too large", async () => {
+    expect((await have("not json")).status).toBe(400);
+    expect((await have(query([{ cacheKey: "../../etc", digest: sha256, size: 10 }]))).status).toBe(400);
+    expect((await have(query([{ cacheKey: finished, digest: sha256, size: 10 }], "../hub"))).status).toBe(400);
+    expect((await have(query([{ cacheKey: finished, digest: sha256, size: -1 }]))).status).toBe(400);
+
+    const tooMany = Array.from({ length: 4097 }, () => ({ cacheKey: finished, digest: sha256, size: 10 }));
+    expect((await have(query(tooMany))).status).toBe(400);
+    expect((await have("x".repeat(1024 * 1024 + 1))).status).toBe(413);
+  });
+});
+
 describe("meshShareHandler", () => {
   const SERVER = "00000000-0000-4000-8000-000000000002";
   const MEMBER = "00000000-0000-4000-8000-000000000001";
@@ -205,6 +269,20 @@ describe("meshShareHandler", () => {
     const before = asked.length;
     await handleMesh(new Request(`http://10.0.0.2:29401${finishedPath}`));
     expect(asked).toHaveLength(before);
+  });
+
+  test("answers which files it has for a shareable repository only", async () => {
+    const ask = async (repository: string) => {
+      const body = JSON.stringify({ repository, files: [{ cacheKey: finished, digest: sha256, size: 10 }] });
+      const signedPath = havePathFor(body);
+      const authorization = await signMeshRequest(async (payload) => signAsNode(member.privateKeyPem, payload), MEMBER, SERVER, { method: "POST", path: signedPath });
+      return handleMesh(new Request(`http://10.0.0.2:29401${signedPath}`, { method: "POST", headers: { authorization }, body }));
+    };
+
+    const shared = await ask(model);
+    expect(shared.status).toBe(200);
+    expect(await shared.json()).toEqual({ files: [expect.stringMatching(/^(verified|unverified)$/)] });
+    expect((await ask("acme/gated-model")).status).toBe(403);
   });
 
   test("leaves coupled members' requests to the stack secret, without the mesh's repository check", async () => {

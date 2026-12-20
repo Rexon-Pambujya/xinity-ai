@@ -1,5 +1,5 @@
 import { describe, expect, mock, test } from "bun:test";
-import { generateNodeKeypair, signAsNode, verifyNodeSignature } from "common-env";
+import { generateNodeKeypair, signAsNode, verifyNodeSignature, type MeshPeer } from "common-env";
 import { mockConfigModule } from "../mock-config";
 
 const configModule = mockConfigModule({ MESH_NETWORK: "10.0.0.0/24" });
@@ -8,7 +8,8 @@ mock.module("../logger", () => ({
   rootLogger: { child: () => ({ info: () => {}, warn: () => {}, error: () => {}, debug: () => {} }) },
 }));
 
-const { meshRequestHandler } = await import("./mesh-network");
+const { meshFileTargets, meshRequestHandler, meshTargetsFrom } = await import("./mesh-network");
+const { createMeshRequestVerifier } = await import("./mesh-request-auth");
 
 const NODE = "00000000-0000-4000-8000-000000000002";
 const PROBER = "00000000-0000-4000-8000-000000000001";
@@ -40,8 +41,34 @@ describe("meshRequestHandler", () => {
 
   test("hands model file requests to the mesh share once it is set, which wants a member's signature", async () => {
     setModelSharing(true);
-    const res = await handle(new Request(`http://10.0.0.2:29401${blobPath}`));
-    expect(res.status).toBe(401);
-    expect(await res.text()).toBe("Unauthorized: missing");
+    for (const request of [new Request(`http://10.0.0.2:29401${blobPath}`), new Request(`http://10.0.0.2:29401/have/${"c".repeat(64)}`, { method: "POST", body: "{}" })]) {
+      const res = await handle(request);
+      expect(res.status).toBe(401);
+      expect(await res.text()).toBe("Unauthorized: missing");
+    }
+  });
+});
+
+describe("meshTargetsFrom", () => {
+  const member = (nodeId: string, address: string): MeshPeer => ({ nodeId, address, probePort: 29401, publicKey: keys.publicKey });
+  const REACHED = "00000000-0000-4000-8000-000000000003";
+  const UNREACHED = "00000000-0000-4000-8000-000000000004";
+  const members = [member(NODE, "10.0.0.2"), member(REACHED, "10.0.0.3"), member(UNREACHED, "10.0.0.4")];
+
+  test("asks the members this node reached, never itself or one it did not reach", () => {
+    const targets = meshTargetsFrom(NODE, members, new Set([NODE, REACHED]), async () => "");
+    expect(targets.map(({ name, url }) => [name, url])).toEqual([[REACHED, "http://10.0.0.3:29401"]]);
+  });
+
+  test("signs as this node for the member it asks, which that member accepts", async () => {
+    const [target] = meshTargetsFrom(NODE, members, new Set([REACHED]), async (payload) => signAsNode(keys.privateKeyPem, payload));
+    const request = { method: "POST", path: `/have/${"c".repeat(64)}` };
+    const verify = createMeshRequestVerifier(REACHED, (nodeId) => (nodeId === NODE ? keys.publicKey : undefined));
+    expect(verify(await target!.authorize(request), request)).toEqual({ ok: true, nodeId: NODE });
+  });
+
+  test("lists nobody to ask while model sharing is off", () => {
+    setModelSharing(false);
+    expect(meshFileTargets(NODE)).toEqual([]);
   });
 });

@@ -7,18 +7,33 @@ import { rootLogger } from "../../logger";
 import { createMeshRequestVerifier } from "../mesh-request-auth";
 import { lastInterconnectCheck } from "../statekeeper";
 import type { SyncInstallation } from "../db-sync";
-import { cachedBlobState } from "./cached-blob-check";
+import { cachedBlobState, knownBlobState } from "./cached-blob-check";
 import { resolveInstallationEntry } from "./catalog";
+import {
+  CACHE_KEY,
+  DIGEST,
+  HAVE_PATH,
+  MAX_QUERY_BYTES,
+  REPOSITORY,
+  fileQuerySchema,
+  havePathFor,
+  type FileQuery,
+  type FileQueryAnswer,
+  type PeerFileAvailability,
+  type PeerTarget,
+} from "./peer-file-query";
 import { cachedRepoDir, streamResumed, type FileRequest, type FileSource } from "./vllm-download";
 
 const log = rootLogger.child({ name: "peer-share" });
 
 const PEER_SHARE_PORT = 29400;
 
-// A repository id has exactly two segments, neither of which can be "." or "..". The cache key names the blob,
-// and the digest is what its content must hash to, since Xet-stored files are cached under another name.
-const REPO_SEGMENT = String.raw`[A-Za-z0-9][\w.-]*`;
-const BLOB_PATH = new RegExp(String.raw`^/blobs/(${REPO_SEGMENT}/${REPO_SEGMENT})/([0-9a-f]{40,64})/([0-9a-f]{40}|[0-9a-f]{64})$`);
+// The cache key names the blob, and the digest is what its content must hash to, since Xet-stored files are
+// cached under another name.
+const BLOB_PATH = /^\/blobs\/([^/]+\/[^/]+)\/([^/]+)\/([^/]+)$/;
+
+/** Whether a request on the mesh port is for the model share rather than a probe. */
+export const isShareRequestPath = (pathname: string) => pathname.startsWith("/blobs/") || pathname.startsWith("/have/");
 
 type PeerFileState = { state: "downloading" | "verifying"; bytes: number } | { state: "absent" };
 
@@ -43,22 +58,29 @@ function rangeResponse(file: BunFile, size: number, range: string | null): Respo
 }
 
 type BlobRequest = { model: string; cacheKey: string; digest: string };
+type ShareRequest = { path: string } & ({ kind: "blob"; blob: BlobRequest } | { kind: "have"; bodyDigest: string });
 
-function blobRequestOf(req: Request): { url: URL; blob: BlobRequest } | Response {
+function shareRequestOf(req: Request): ShareRequest | Response {
   const url = URL.parse(req.url);
   if (!url) {
     return new Response("Bad Request", { status: 400 });
   }
-  const match = req.method === "GET" ? BLOB_PATH.exec(url.pathname) : null;
-  if (!match) {
-    return new Response("Not found", { status: 404 });
+  const blob = req.method === "GET" ? BLOB_PATH.exec(url.pathname) : null;
+  if (blob && REPOSITORY.test(blob[1]!) && CACHE_KEY.test(blob[2]!) && DIGEST.test(blob[3]!)) {
+    return { path: url.pathname, kind: "blob", blob: { model: blob[1]!, cacheKey: blob[2]!, digest: blob[3]! } };
   }
-  return { url, blob: { model: match[1]!, cacheKey: match[2]!, digest: match[3]! } };
+  const have = req.method === "POST" ? HAVE_PATH.exec(url.pathname) : null;
+  if (have) {
+    return { path: url.pathname, kind: "have", bodyDigest: have[1]! };
+  }
+  return new Response("Not found", { status: 404 });
 }
+
+const blobPathOf = (model: string, cacheKey: string) => path.join(cachedRepoDir(model), "blobs", cacheKey);
 
 // Any file in the cache is shared, from any revision, but only once its content matches the digest.
 async function serveCachedBlob({ model, cacheKey, digest }: BlobRequest, range: string | null): Promise<Response> {
-  const blob = path.join(cachedRepoDir(model), "blobs", cacheKey);
+  const blob = blobPathOf(model, cacheKey);
   const cached = await cachedBlobState(blob, digest);
   if (cached.state === "verified") {
     return rangeResponse(Bun.file(blob), cached.size, range);
@@ -71,20 +93,71 @@ async function serveCachedBlob({ model, cacheKey, digest }: BlobRequest, range: 
   return Response.json(state, { status: 404 });
 }
 
-/** Serves the members of this node's groups, which prove they hold the stack's secret. */
-export function peerShareHandler(secret: () => string): (req: Request) => Promise<Response> {
-  const verify = createRequestVerifier();
-  return async (req) => {
-    const parsed = blobRequestOf(req);
+async function readFileQuery(req: Request, bodyDigest: string): Promise<FileQuery | Response> {
+  if (Number(req.headers.get("content-length") ?? 0) > MAX_QUERY_BYTES) {
+    return new Response("Payload Too Large", { status: 413 });
+  }
+  const body = await req.text();
+  if (Buffer.byteLength(body) > MAX_QUERY_BYTES) {
+    return new Response("Payload Too Large", { status: 413 });
+  }
+  // The signature covers the path, and the path names the body's hash.
+  if (havePathFor(body) !== `/have/${bodyDigest}`) {
+    return new Response("Body does not match the signed request", { status: 400 });
+  }
+  const parsed = fileQuerySchema.safeParse(JSON.parse(body || "null"));
+  return parsed.success ? parsed.data : new Response("Bad Request", { status: 400 });
+}
+
+// Answered from what is on disk and already known, never by hashing, so asking stays cheap for the peer.
+async function answerFileQuery({ repository, files }: FileQuery): Promise<FileQueryAnswer> {
+  const states = await Promise.all(files.map(async ({ cacheKey, digest, size }): Promise<PeerFileAvailability> => {
+    const blob = blobPathOf(repository, cacheKey);
+    const known = await knownBlobState(blob, digest, size);
+    if (known !== "absent") {
+      return known === "verified" ? "verified" : "unverified";
+    }
+    return (await fileSize(`${blob}.incomplete`)) === undefined ? "absent" : "downloading";
+  }));
+  return { files: states };
+}
+
+type Authenticate = (req: Request, path: string) => { ok: true } | { ok: false; reason: string };
+
+function createShareHandler(authenticate: Authenticate, isShareable: (model: string) => Promise<boolean>) {
+  return async (req: Request): Promise<Response> => {
+    const parsed = shareRequestOf(req);
     if (parsed instanceof Response) {
       return parsed;
     }
-    const verdict = verify(secret(), req.headers.get("authorization"), { method: req.method, path: parsed.url.pathname });
+    const verdict = authenticate(req, parsed.path);
     if (!verdict.ok) {
       return new Response(`Unauthorized: ${verdict.reason}`, { status: 401 });
     }
-    return serveCachedBlob(parsed.blob, req.headers.get("range"));
+    if (parsed.kind === "blob") {
+      if (!(await isShareable(parsed.blob.model))) {
+        return new Response("Not shared", { status: 403 });
+      }
+      return serveCachedBlob(parsed.blob, req.headers.get("range"));
+    }
+    const query = await readFileQuery(req, parsed.bodyDigest).catch(() => new Response("Bad Request", { status: 400 }));
+    if (query instanceof Response) {
+      return query;
+    }
+    if (!(await isShareable(query.repository))) {
+      return new Response("Not shared", { status: 403 });
+    }
+    return Response.json(await answerFileQuery(query));
   };
+}
+
+/** Serves the members of this node's groups, which prove they hold the stack's secret, every cached file. */
+export function peerShareHandler(secret: () => string): (req: Request) => Promise<Response> {
+  const verify = createRequestVerifier();
+  return createShareHandler(
+    (req, signedPath) => verify(secret(), req.headers.get("authorization"), { method: req.method, path: signedPath }),
+    async () => true,
+  );
 }
 
 export type MeshShareOptions = {
@@ -97,20 +170,10 @@ export type MeshShareOptions = {
 /** Serves the other mesh members, which sign with their own node keys, files of shareable repositories only. */
 export function meshShareHandler({ selfId, publicKeyOf, isShareable }: MeshShareOptions): (req: Request) => Promise<Response> {
   const verify = createMeshRequestVerifier(selfId, publicKeyOf);
-  return async (req) => {
-    const parsed = blobRequestOf(req);
-    if (parsed instanceof Response) {
-      return parsed;
-    }
-    const verdict = verify(req.headers.get("authorization"), { method: req.method, path: parsed.url.pathname });
-    if (!verdict.ok) {
-      return new Response(`Unauthorized: ${verdict.reason}`, { status: 401 });
-    }
-    if (!(await isShareable(parsed.blob.model))) {
-      return new Response("Not shared on the mesh", { status: 403 });
-    }
-    return serveCachedBlob(parsed.blob, req.headers.get("range"));
-  };
+  return createShareHandler(
+    (req, signedPath) => verify(req.headers.get("authorization"), { method: req.method, path: signedPath }),
+    isShareable,
+  );
 }
 
 function createPeerShare(handler: (req: Request) => Promise<Response>) {
@@ -131,7 +194,7 @@ function createPeerShare(handler: (req: Request) => Promise<Response>) {
       boundTo = key;
       servers = addresses.flatMap((address) => {
         try {
-          return [Bun.serve({ hostname: address, port: PEER_SHARE_PORT, fetch: handler })];
+          return [Bun.serve({ hostname: address, port: PEER_SHARE_PORT, maxRequestBodySize: MAX_QUERY_BYTES, fetch: handler })];
         } catch (err) {
           log.warn({ err, address }, "Cannot share model files on this coupling address");
           return [];
@@ -203,6 +266,18 @@ async function copyFromPeer(
     await Bun.sleep(Math.min(PEER_POLL_MS, stallMs / 4));
   }
   return false;
+}
+
+/** The leader of this node's group, asked over the coupling with the stack's secret like its file transfers. */
+export function groupLeaderTarget(group: DesiredGroup | null | undefined): PeerTarget | undefined {
+  if (!group || group.rank === 0 || !group.masterHost.address) {
+    return undefined;
+  }
+  return {
+    name: group.masterHost.machineName,
+    url: `http://${group.masterHost.address}:${PEER_SHARE_PORT}`,
+    authorize: async (request) => signRequest(config.tether.secret, request),
+  };
 }
 
 export function peerSourceFor(group: DesiredGroup | null | undefined): FileSource | undefined {

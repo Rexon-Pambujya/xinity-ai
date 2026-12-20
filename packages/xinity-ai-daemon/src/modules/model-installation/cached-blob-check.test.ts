@@ -7,7 +7,7 @@ mock.module("../../logger", () => ({
   rootLogger: { child: () => ({ info: () => {}, warn: () => {}, error: () => {}, debug: () => {} }) },
 }));
 
-const { cachedBlobState, rememberVerifiedBlob } = await import("./cached-blob-check");
+const { cachedBlobState, knownBlobState, rememberVerifiedBlob } = await import("./cached-blob-check");
 
 const dir = path.join(os.tmpdir(), `cached-blob-check-test-${Date.now()}`);
 const sha256 = (data: Uint8Array | string) => new Bun.CryptoHasher("sha256").update(data).digest("hex");
@@ -56,11 +56,15 @@ describe("cachedBlobState", () => {
     const digest = sha256("0123456789");
     expect((await cachedBlobState(file, digest)).state).toBe("verified");
 
-    replace(file, "9876543210");
-    expect(await cachedBlobState(file, digest)).toEqual({ state: "absent" });
+    // Swapping quickly, many times over, lands same-size files in the same millisecond and in neighbouring
+    // file ids, which must still count as changed.
+    for (let round = 0; round < 20; round++) {
+      replace(file, "9876543210");
+      expect(await cachedBlobState(file, digest)).toEqual({ state: "absent" });
 
-    replace(file, "0123456789");
-    expect((await cachedBlobState(file, digest)).state).toBe("verified");
+      replace(file, "0123456789");
+      expect((await cachedBlobState(file, digest)).state).toBe("verified");
+    }
 
     fs.rmSync(file);
     expect(await cachedBlobState(file, digest)).toEqual({ state: "absent" });
@@ -83,5 +87,24 @@ describe("cachedBlobState", () => {
     fs.symlinkSync(target, link);
 
     expect(await cachedBlobState(link, sha256("0123456789"))).toEqual({ state: "absent" });
+  });
+});
+
+describe("knownBlobState", () => {
+  test("tells unchecked, verified and refused files apart without hashing, and checks the size", async () => {
+    const file = blob("known", "0123456789");
+    const digest = sha256("0123456789");
+
+    expect(await knownBlobState(file, digest, 10)).toBe("unchecked");
+    expect(await knownBlobState(file, digest, 11)).toBe("absent");
+    expect(await knownBlobState(path.join(dir, "missing"), digest, 10)).toBe("absent");
+
+    await cachedBlobState(file, digest);
+    expect(await knownBlobState(file, digest, 10)).toBe("verified");
+
+    replace(file, "9876543210");
+    expect(await knownBlobState(file, digest, 10)).toBe("unchecked");
+    await cachedBlobState(file, digest);
+    expect(await knownBlobState(file, digest, 10)).toBe("absent");
   });
 });
