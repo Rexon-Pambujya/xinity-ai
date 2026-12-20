@@ -1,4 +1,4 @@
-import { lstat } from "node:fs/promises";
+import { lstat, open } from "node:fs/promises";
 import type { IdentifiedModelFile, ModelFile } from "./model-file-manifest";
 
 export type DigestAlgorithm = IdentifiedModelFile["digestAlgorithm"];
@@ -22,6 +22,8 @@ export function digestAlgorithmOf(digest: string): DigestAlgorithm | undefined {
   return undefined;
 }
 
+const HASH_CHUNK_BYTES = 1024 * 1024;
+
 export async function fileDigest(
   filePath: string,
   algorithm: DigestAlgorithm,
@@ -31,13 +33,21 @@ export async function fileDigest(
   const git = algorithm === "git-sha1";
   const hash = new Bun.CryptoHasher(git ? "sha1" : "sha256");
   if (git) hash.update(`blob ${size}\0`);
-  let hashed = 0;
-  for await (const chunk of Bun.file(filePath).stream()) {
-    hash.update(chunk);
-    onBytes(hashed += chunk.byteLength);
-    // Reads from the page cache can settle without leaving the event loop, which would stall the daemon
-    // for the whole of a multi-gigabyte weight file.
-    await new Promise((resolve) => setImmediate(resolve));
+  // An explicit handle is closed the moment hashing ends. A file stream closes lazily, and until it does Windows
+  // refuses to replace the file. Each read also goes through the thread pool, so a multi-gigabyte weight file
+  // never holds up the event loop.
+  const handle = await open(filePath, "r");
+  try {
+    const buffer = Buffer.allocUnsafe(HASH_CHUNK_BYTES);
+    let hashed = 0;
+    for (;;) {
+      const { bytesRead } = await handle.read(buffer, 0, buffer.byteLength, null);
+      if (bytesRead === 0) break;
+      hash.update(buffer.subarray(0, bytesRead));
+      onBytes(hashed += bytesRead);
+    }
+  } finally {
+    await handle.close();
   }
   return hash.digest("hex");
 }
