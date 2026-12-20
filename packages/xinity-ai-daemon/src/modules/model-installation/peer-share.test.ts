@@ -21,8 +21,11 @@ const finished = "a".repeat(64);
 const partial = "b".repeat(64);
 const blobs = path.join(testCacheDir, "hub", `models--${model.replace("/", "--")}`, "blobs");
 const contents = new TextEncoder().encode("0123456789");
+const sha256 = new Bun.CryptoHasher("sha256").update(contents).digest("hex");
+const gitSha1 = new Bun.CryptoHasher("sha1").update(`blob ${contents.byteLength}\0`).update(contents).digest("hex");
+const finishedPath = `/blobs/${model}/${finished}/${sha256}`;
 
-const handle = peerShareHandler(() => new Set([model]), () => SECRET);
+const handle = peerShareHandler(() => SECRET);
 
 function get(blobPath: string, headers: Record<string, string> = {}, signedPath = blobPath): Promise<Response> {
   return handle(new Request(`http://192.168.100.1:29400${blobPath}`, {
@@ -42,44 +45,77 @@ afterAll(() => {
 
 describe("peerShareHandler", () => {
   test("serves a finished file whole and from where a copy left off", async () => {
-    const whole = await get(`/blobs/${model}/${finished}`);
+    const whole = await get(finishedPath);
     expect(whole.status).toBe(200);
     expect(new Uint8Array(await whole.arrayBuffer())).toEqual(contents);
 
-    const resumed = await get(`/blobs/${model}/${finished}`, { range: "bytes=4-" });
+    const resumed = await get(finishedPath, { range: "bytes=4-" });
     expect(resumed.status).toBe(206);
     expect(resumed.headers.get("content-range")).toBe("bytes 4-9/10");
     expect(new Uint8Array(await resumed.arrayBuffer())).toEqual(contents.subarray(4));
 
-    expect((await get(`/blobs/${model}/${finished}`, { range: "bytes=10-" })).status).toBe(416);
+    expect((await get(finishedPath, { range: "bytes=10-" })).status).toBe(416);
+  });
+
+  test("serves a small file checked against its git blob id", async () => {
+    fs.writeFileSync(path.join(blobs, gitSha1), contents);
+    const small = await get(`/blobs/${model}/${gitSha1}/${gitSha1}`);
+    expect(small.status).toBe(200);
+    expect(new Uint8Array(await small.arrayBuffer())).toEqual(contents);
+  });
+
+  test("serves any repository in its cache, from any revision, not only the model its group runs", async () => {
+    const other = "acme/older-model";
+    const otherBlobs = path.join(testCacheDir, "hub", "models--acme--older-model", "blobs");
+    fs.mkdirSync(otherBlobs, { recursive: true });
+    fs.writeFileSync(path.join(otherBlobs, finished), contents);
+
+    expect((await get(`/blobs/${other}/${finished}/${sha256}`)).status).toBe(200);
+  });
+
+  test("refuses a file whose content does not match the requested digest", async () => {
+    const tampered = "e".repeat(64);
+    fs.writeFileSync(path.join(blobs, tampered), "9876543210");
+
+    const refused = await get(`/blobs/${model}/${tampered}/${sha256}`);
+    expect(refused.status).toBe(404);
+    expect(await refused.json()).toEqual({ state: "absent" });
+    expect((await get(`/blobs/${model}/${finished}/${"f".repeat(64)}`)).status).toBe(404);
   });
 
   test("says how far a file still downloading has got, and when it has no file at all", async () => {
-    const downloading = await get(`/blobs/${model}/${partial}`);
+    const downloading = await get(`/blobs/${model}/${partial}/${sha256}`);
     expect(downloading.status).toBe(404);
     expect(await downloading.json()).toEqual({ state: "downloading", bytes: 4 });
 
-    const absent = await get(`/blobs/${model}/${"c".repeat(64)}`);
+    const absent = await get(`/blobs/${model}/${"c".repeat(64)}/${sha256}`);
     expect(await absent.json()).toEqual({ state: "absent" });
+
+    const unknownRepo = await get(`/blobs/nobody/nothing/${finished}/${sha256}`);
+    expect(await unknownRepo.json()).toEqual({ state: "absent" });
   });
 
-  test("refuses a model it does not share, an unsigned or replayed request, and one signed for another path", async () => {
-    expect((await get(`/blobs/other/model/${finished}`)).status).toBe(403);
-
-    const unsigned = await handle(new Request(`http://192.168.100.1:29400/blobs/${model}/${finished}`));
+  test("refuses an unsigned or replayed request, and one signed for another path or digest", async () => {
+    const unsigned = await handle(new Request(`http://192.168.100.1:29400${finishedPath}`));
     expect(unsigned.status).toBe(401);
 
-    const authorization = signRequest(SECRET, { method: "GET", path: `/blobs/${model}/${finished}` });
-    const once = () => handle(new Request(`http://192.168.100.1:29400/blobs/${model}/${finished}`, { headers: { authorization } }));
+    const authorization = signRequest(SECRET, { method: "GET", path: finishedPath });
+    const once = () => handle(new Request(`http://192.168.100.1:29400${finishedPath}`, { headers: { authorization } }));
     expect((await once()).status).toBe(200);
     expect((await once()).status).toBe(401);
 
-    expect((await get(`/blobs/${model}/${finished}`, {}, `/blobs/${model}/${partial}`)).status).toBe(401);
+    expect((await get(finishedPath, {}, `/blobs/${model}/${partial}/${sha256}`)).status).toBe(401);
+    expect((await get(finishedPath, {}, `/blobs/${model}/${finished}/${"f".repeat(64)}`)).status).toBe(401);
   });
 
-  test("answers nothing but blob requests", async () => {
+  test("answers nothing but blob requests, and never a path outside a repository's blobs", async () => {
     expect((await get("/../../etc/passwd")).status).toBe(404);
-    expect((await handle(new Request(`http://192.168.100.1:29400/blobs/${model}/${finished}`, { method: "DELETE" }))).status).toBe(404);
+    expect((await get(`/blobs/${model}/${finished}`)).status).toBe(404);
+    expect((await get(`/blobs/../hub/${finished}/${sha256}`)).status).toBe(404);
+    expect((await get(`/blobs/a/../${finished}/${sha256}`)).status).toBe(404);
+    expect((await get(`/blobs/a/b/c/${finished}/${sha256}`)).status).toBe(404);
+    expect((await get(`/blobs/${model}/${finished}/${sha256.slice(0, 50)}`)).status).toBe(404);
+    expect((await handle(new Request(`http://192.168.100.1:29400${finishedPath}`, { method: "DELETE" }))).status).toBe(404);
   });
 
   test("turns away a scanner's request without a Host header", async () => {
@@ -118,7 +154,6 @@ describe("peerSourceFor", () => {
     members: [],
   });
   const copyDir = path.join(testCacheDir, "copies");
-  const sha256 = new Bun.CryptoHasher("sha256").update(contents).digest("hex");
   const request = (etag: string, stallMs = 1000) => ({
     file: {
       repository: model, revision: "a".repeat(40), path: "model.safetensors", size: contents.byteLength,
@@ -154,7 +189,7 @@ describe("peerSourceFor", () => {
     const { fetched, calls, path: copied } = await fetchFromPeer(() => new Response(contents), "etag-finished");
 
     expect(fetched).toBe(true);
-    expect(calls[0]).toEqual({ url: `http://192.168.100.1:29400/blobs/${model}/etag-finished`, headers: { authorization: expect.stringMatching(/^Xinity /) } });
+    expect(calls[0]).toEqual({ url: `http://192.168.100.1:29400/blobs/${model}/etag-finished/${sha256}`, headers: { authorization: expect.stringMatching(/^Xinity /) } });
     expect(new Uint8Array(fs.readFileSync(copied))).toEqual(contents);
   });
 
@@ -167,6 +202,18 @@ describe("peerSourceFor", () => {
 
     expect(fetched).toBe(true);
     expect(calls).toHaveLength(3);
+  });
+
+  test("waits while rank 0 is still verifying the file, including the switch from downloading to verifying", async () => {
+    const answers = [
+      peerFile({ state: "downloading", bytes: 10 }),
+      peerFile({ state: "verifying", bytes: 2 }),
+      peerFile({ state: "verifying", bytes: 6 }),
+    ];
+    const { fetched, calls } = await fetchFromPeer((attempt) => answers[attempt - 1] ?? new Response(contents), "etag-verifying", 200);
+
+    expect(fetched).toBe(true);
+    expect(calls).toHaveLength(4);
   });
 
   test("declines once rank 0's download stops growing, or when it lacks the file or refuses", async () => {
@@ -189,7 +236,7 @@ describe("peerSourceFor", () => {
         if (url.endsWith(`/api/models/${model}`)) return Response.json({ sha: revision });
         if (url.includes("/tree/")) return Response.json([{ type: "file", path: file, lfs: { size: contents.length, oid: sha256 } }]);
         if (init?.method === "HEAD") return new Response(null, { headers: { etag } });
-        if (url === `http://${leaderAddress}:29400/blobs/${model}/${etag}`) return peer();
+        if (url === `http://${leaderAddress}:29400/blobs/${model}/${etag}/${sha256}`) return peer();
         return hub();
       }) as typeof fetch);
       try {

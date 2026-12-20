@@ -6,6 +6,7 @@ import { config } from "../../config";
 import { rootLogger } from "../../logger";
 import { lastInterconnectCheck } from "../statekeeper";
 import type { SyncInstallation } from "../db-sync";
+import { cachedBlobState } from "./cached-blob-check";
 import { resolveInstallationEntry } from "./catalog";
 import { cachedRepoDir, streamResumed, type FileRequest, type FileSource } from "./vllm-download";
 
@@ -13,9 +14,12 @@ const log = rootLogger.child({ name: "peer-share" });
 
 const PEER_SHARE_PORT = 29400;
 
-const BLOB_PATH = /^\/blobs\/(.+)\/([0-9a-f]{40,64})$/;
+// A repository id has exactly two segments, neither of which can be "." or "..". The cache key names the blob,
+// and the digest is what its content must hash to, since Xet-stored files are cached under another name.
+const REPO_SEGMENT = String.raw`[A-Za-z0-9][\w.-]*`;
+const BLOB_PATH = new RegExp(String.raw`^/blobs/(${REPO_SEGMENT}/${REPO_SEGMENT})/([0-9a-f]{40,64})/([0-9a-f]{40}|[0-9a-f]{64})$`);
 
-type PeerFileState = { state: "downloading"; bytes: number } | { state: "absent" };
+type PeerFileState = { state: "downloading" | "verifying"; bytes: number } | { state: "absent" };
 
 async function fileSize(file: string): Promise<number | undefined> {
   return (await stat(file).catch(() => undefined))?.size;
@@ -37,7 +41,7 @@ function rangeResponse(file: BunFile, size: number, range: string | null): Respo
   });
 }
 
-export function peerShareHandler(sharedModels: () => ReadonlySet<string>, secret: () => string): (req: Request) => Promise<Response> {
+export function peerShareHandler(secret: () => string): (req: Request) => Promise<Response> {
   const verify = createRequestVerifier();
   return async (req) => {
     const url = URL.parse(req.url);
@@ -53,19 +57,20 @@ export function peerShareHandler(sharedModels: () => ReadonlySet<string>, secret
       return new Response(`Unauthorized: ${verdict.reason}`, { status: 401 });
     }
     const model = match[1]!;
-    const hash = match[2]!;
-    // Checked before the name reaches a path, so only repositories this node shares can be read.
-    if (!sharedModels().has(model)) {
-      return new Response("Not shared", { status: 403 });
+    const cacheKey = match[2]!;
+    const digest = match[3]!;
+    // Any file in the cache is shared, from any revision, but only once its content matches the digest.
+    const blob = path.join(cachedRepoDir(model), "blobs", cacheKey);
+    const cached = await cachedBlobState(blob, digest);
+    if (cached.state === "verified") {
+      return rangeResponse(Bun.file(blob), cached.size, req.headers.get("range"));
     }
-    const blob = path.join(cachedRepoDir(model), "blobs", hash);
-    const size = await fileSize(blob);
-    if (size === undefined) {
-      const bytes = await fileSize(`${blob}.incomplete`);
-      const state: PeerFileState = bytes === undefined ? { state: "absent" } : { state: "downloading", bytes };
-      return Response.json(state, { status: 404 });
+    if (cached.state === "verifying") {
+      return Response.json(cached satisfies PeerFileState, { status: 404 });
     }
-    return rangeResponse(Bun.file(blob), size, req.headers.get("range"));
+    const bytes = await fileSize(`${blob}.incomplete`);
+    const state: PeerFileState = bytes === undefined ? { state: "absent" } : { state: "downloading", bytes };
+    return Response.json(state, { status: 404 });
   };
 }
 
@@ -100,17 +105,16 @@ function createPeerShare(handler: (req: Request) => Promise<Response>) {
   };
 }
 
-let sharedModels: ReadonlySet<string> = new Set();
-const peerShare = createPeerShare(peerShareHandler(() => sharedModels, () => config.tether.secret));
+const peerShare = createPeerShare(peerShareHandler(() => config.tether.secret));
 
 export async function sharePeerFilesFor(installations: SyncInstallation[]): Promise<void> {
   // Rank 0 downloads a group's model first, so it shares it with the other members, on its own coupled addresses.
   const leading = installations.filter((installation) => installation.group?.rank === 0);
   const entries = await Promise.all(leading.map((installation) => resolveInstallationEntry(installation.specifier, "vllm")));
-  sharedModels = new Set(entries.flatMap((entry) => (entry ? [entry.engineSpecifier] : [])));
+  const leadsVllmModel = entries.some(Boolean);
   const subnets = new Set(leading.flatMap((installation) => installation.group!.addresses.map(({ subnet }) => subnet)));
   const addresses = lastInterconnectCheck().flatMap(rdmaPathsOf).filter(({ subnet }) => subnets.has(subnet)).map(({ address }) => address);
-  peerShare.share(sharedModels.size > 0 ? [...new Set(addresses)] : []);
+  peerShare.share(leadsVllmModel ? [...new Set(addresses)] : []);
 }
 
 const PEER_POLL_MS = 5_000;
@@ -121,10 +125,11 @@ async function copyFromPeer(
   { file, etag, incompletePath, stallMs, onBytes }: FileRequest,
 ): Promise<boolean> {
   const model = file.repository;
-  const blobPath = `/blobs/${model}/${etag}`;
-  let peerBytes = -1;
+  const blobPath = `/blobs/${model}/${etag}/${file.digest}`;
+  let peerProgress = "";
   let grewAt = Date.now();
-  // The peer serves only files it has finished, so one it is still downloading is waited for while it grows.
+  // The peer serves only files it has finished and verified, so one it is still downloading or hashing is
+  // waited for while that makes progress.
   const request = (fromByte: number, signal: AbortSignal) => fetch(`${url}${blobPath}`, {
     headers: {
       authorization: signRequest(config.tether.secret, { method: "GET", path: blobPath }),
@@ -148,11 +153,12 @@ async function copyFromPeer(
       return true;
     }
     const peerFile = outcome.status === 404 ? (await outcome.json().catch(() => undefined)) as PeerFileState | undefined : undefined;
-    if (peerFile?.state !== "downloading") {
+    if (peerFile?.state !== "downloading" && peerFile?.state !== "verifying") {
       return false;
     }
-    if (peerFile.bytes > peerBytes) {
-      peerBytes = peerFile.bytes;
+    const progress = `${peerFile.state}:${peerFile.bytes}`;
+    if (progress !== peerProgress) {
+      peerProgress = progress;
       grewAt = Date.now();
     }
     await Bun.sleep(Math.min(PEER_POLL_MS, stallMs / 4));

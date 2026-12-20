@@ -6,6 +6,7 @@ import { buildRules, selectFiles } from "./file-filter";
 import { blobSize, matchesModelFile } from "./model-file-integrity";
 import { modelFileManifest, type HfTreeEntry, type IdentifiedModelFile, type ModelFile } from "./model-file-manifest";
 import { ensureCacheSpace, getDirSize } from "./cache-eviction";
+import { rememberVerifiedBlob } from "./cached-blob-check";
 
 const log = rootLogger.child({ name: "vllm-download" });
 
@@ -199,8 +200,11 @@ async function ensureBlob(
   { etag, stallMs, source, onBytes }: { etag: string; stallMs: number; source?: FileSource; onBytes: FileRequest["onBytes"] },
 ): Promise<void> {
   const { repository: model, path: filePath, size: expectedSize } = file;
+  const verified = async () => {
+    if (file.digest !== null) await rememberVerifiedBlob(blobPath, file.digest);
+  };
   if (await blobSize(blobPath) !== undefined) {
-    if (await matchesModelFile(blobPath, file)) return;
+    if (await matchesModelFile(blobPath, file)) return verified();
     log.warn({ model, filePath }, "Discarding corrupt cached model file");
     await unlink(blobPath);
   }
@@ -212,6 +216,7 @@ async function ensureBlob(
       return false;
     }
     await rename(incompletePath, blobPath);
+    await verified();
     return true;
   };
 
