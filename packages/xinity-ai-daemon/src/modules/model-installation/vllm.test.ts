@@ -97,6 +97,7 @@ mock.module("../statekeeper", () => ({
 const vllmDownload = await import("./vllm-download");
 const downloadModelSpy = spyOn(vllmDownload, "downloadModel").mockResolvedValue(undefined);
 const largestWeightFileSpy = spyOn(vllmDownload, "largestWeightFileBytes").mockResolvedValue(0);
+const { provideMeshSources } = await import("./peer-sources");
 
 mock.module("./page-cache", () => ({
   dropPageCache: mock(() => Promise.resolve()),
@@ -809,6 +810,31 @@ describe("members of a group served across nodes", () => {
     await syncSettled([member], createMockOps({ checkHealth: mock(() => Promise.resolve(true)) }));
     expect(downloadModelSpy.mock.calls[0]![3]?.source).toMatchObject({ name: "asus-7" });
     expect(stateWrites.find(([id, state]) => id === member.id && state === "downloading")?.[2]?.statusMessage).toBe("Copying from asus-7");
+  });
+
+  test("asks mesh members for a model's files when the mesh offers them, and downloads as before when it does not", async () => {
+    const findSources = mock(async () => new Map());
+    const asked: string[] = [];
+    provideMeshSources(async (model) => {
+      asked.push(model);
+      return findSources;
+    });
+    try {
+      const shared = makeInstallation("mesh-shared");
+      downloadModelSpy.mockClear();
+      await syncSettled([shared], createMockOps({ checkHealth: mock(() => Promise.resolve(true)) }));
+      expect(asked).toEqual([shared.specifier]);
+      expect(downloadModelSpy.mock.calls[0]![3]?.findSources).toBe(findSources);
+      expect(stateWrites.find(([id, state]) => id === shared.id && state === "downloading")?.[2]?.statusMessage).toBe("Downloading model, from other nodes where possible");
+    } finally {
+      provideMeshSources(undefined);
+    }
+
+    const alone = makeInstallation("mesh-alone");
+    downloadModelSpy.mockClear();
+    await syncSettled([alone], createMockOps({ checkHealth: mock(() => Promise.resolve(true)) }));
+    expect(downloadModelSpy.mock.calls[0]![3]?.findSources).toBeUndefined();
+    expect(stateWrites.find(([id, state]) => id === alone.id && state === "downloading")?.[2]?.statusMessage).toBe("Downloading model");
   });
 
   test("fails a member whose coupling address something else on its network already holds", async () => {

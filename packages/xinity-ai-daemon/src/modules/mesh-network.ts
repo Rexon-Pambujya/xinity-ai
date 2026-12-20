@@ -7,7 +7,9 @@ import { rootLogger } from "../logger";
 import { probeAnswerer, probePeer } from "./mesh-probe";
 import { signMeshRequest } from "./mesh-request-auth";
 import { MAX_QUERY_BYTES, type PeerTarget } from "./model-installation/peer-file-query";
-import { isShareRequestPath, meshShareHandler } from "./model-installation/peer-share";
+import { findPeerSources, isShareRequestPath, meshShareHandler } from "./model-installation/peer-share";
+import { provideMeshSources } from "./model-installation/peer-sources";
+import type { FindSources } from "./model-installation/vllm-download";
 import { isPublicUngatedRepository } from "./model-installation/repository-access";
 import { signPayloadAsNode } from "./statekeeper";
 import { reportMesh } from "./tether-client";
@@ -125,6 +127,22 @@ export function meshFileTargets(nodeId: string): PeerTarget[] {
   return config.mesh?.modelSharing ? meshTargetsFrom(nodeId, peers, reachable, signPayloadAsNode) : [];
 }
 
+/**
+ * Mesh members are asked about public, ungated models only, the same rule they serve by, so the name of a
+ * private or gated model never goes out to them.
+ */
+export async function meshSourcesFrom(
+  model: string,
+  selfId: string,
+  targets: readonly PeerTarget[],
+  isShareable: (model: string) => Promise<boolean>,
+): Promise<FindSources | undefined> {
+  if (targets.length === 0 || !(await isShareable(model))) {
+    return undefined;
+  }
+  return findPeerSources(selfId, targets);
+}
+
 export function startMesh(nodeId: string): () => void {
   let timer: Timer | undefined;
   let stopped = false;
@@ -143,9 +161,11 @@ export function startMesh(nodeId: string): () => void {
     }
   };
   void round();
+  provideMeshSources((model) => meshSourcesFrom(model, nodeId, meshFileTargets(nodeId), isPublicUngatedRepository));
   return () => {
     stopped = true;
     clearTimeout(timer);
     listenFor(nodeId, null);
+    provideMeshSources(undefined);
   };
 }

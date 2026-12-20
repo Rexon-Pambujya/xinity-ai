@@ -35,6 +35,7 @@ import { isKnownModelType, type ModelSizingFields, type ModelType } from "common
 import { dropPageCache } from "./page-cache";
 import { addressInUse, coupledPaths, linkedSubnets, memberGroupFrom } from "./coupling-network";
 import { peerSourceFor, sharePeerFilesFor } from "./peer-share";
+import { meshSourcesFor } from "./peer-sources";
 import { resolveInstallationEntry, type InstallationEntry } from "./catalog";
 import { updateInstallationState, getLocalInstallationState, getLocalInstallationStates } from "./state";
 
@@ -267,14 +268,15 @@ async function ensureDownloaded(installation: SyncInstallation, entry: Installat
   if (previous?.engineSpecifier === entry.engineSpecifier && previous.revision === entry.revision) {
     return;
   }
+  const { engineSpecifier, revision } = entry;
   const source = peerSourceFor(installation.group);
+  const findSources = await meshSourcesFor(engineSpecifier);
   await updateInstallationState(installation.id, "downloading", {
-    statusMessage: source ? `Copying from ${source.name}` : "Downloading model",
+    statusMessage: source ? `Copying from ${source.name}` : findSources ? "Downloading model, from other nodes where possible" : "Downloading model",
     progress: 0,
     ...groupReport(installation, "preparing"),
   });
-  const { engineSpecifier, revision } = entry;
-  await downloadModel(engineSpecifier, throttledDownloadProgress(installation.id, 5000), entry.downloadFilter, { source, revision });
+  await downloadModel(engineSpecifier, throttledDownloadProgress(installation.id, 5000), entry.downloadFilter, { source, revision, findSources });
   downloaded.set(installation.id, { engineSpecifier, revision });
 }
 

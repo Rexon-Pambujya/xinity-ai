@@ -8,7 +8,7 @@ mock.module("../logger", () => ({
   rootLogger: { child: () => ({ info: () => {}, warn: () => {}, error: () => {}, debug: () => {} }) },
 }));
 
-const { meshFileTargets, meshRequestHandler, meshTargetsFrom } = await import("./mesh-network");
+const { meshFileTargets, meshRequestHandler, meshSourcesFrom, meshTargetsFrom } = await import("./mesh-network");
 const { createMeshRequestVerifier } = await import("./mesh-request-auth");
 
 const NODE = "00000000-0000-4000-8000-000000000002";
@@ -70,5 +70,26 @@ describe("meshTargetsFrom", () => {
   test("lists nobody to ask while model sharing is off", () => {
     setModelSharing(false);
     expect(meshFileTargets(NODE)).toEqual([]);
+  });
+});
+
+describe("meshSourcesFrom", () => {
+  const target = { name: "peer", url: "http://10.0.0.3:29401", authorize: async () => "" };
+
+  test("asks no member about a model that is not public and ungated, so its name stays on this node", async () => {
+    const checked: string[] = [];
+    const isShareable = async (model: string) => {
+      checked.push(model);
+      return model === "acme/public";
+    };
+    expect(await meshSourcesFrom("acme/gated", NODE, [target], isShareable)).toBeUndefined();
+    expect(typeof (await meshSourcesFrom("acme/public", NODE, [target], isShareable))).toBe("function");
+    expect(checked).toEqual(["acme/gated", "acme/public"]);
+  });
+
+  test("does not even look up a model when no member is there to ask", async () => {
+    const isShareable = mock(async () => true);
+    expect(await meshSourcesFrom("acme/public", NODE, [], isShareable)).toBeUndefined();
+    expect(isShareable).not.toHaveBeenCalled();
   });
 });
