@@ -1,6 +1,6 @@
 import { describe, test, expect, mock, beforeEach, afterEach, spyOn } from "bun:test";
 import { mockDaemonConfig } from "../../mock-config";
-import type { FileSource } from "./vllm-download";
+import type { FileSource, FindSources } from "./vllm-download";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
@@ -217,6 +217,175 @@ describe("downloadModel revisions", () => {
       await expect(downloadModel(model, async () => {}, [], { revision: missing })).rejects.toThrow("unknown commit");
       expect(requests).toEqual([`GET ${api}/tree/${missing}?recursive=true`]);
       expect(fs.existsSync(mainRef)).toBe(false);
+    } finally {
+      hub.mockRestore();
+    }
+  });
+});
+
+describe("downloadModel with peer sources", () => {
+  const model = "test/peers";
+  const commit = "d".repeat(40);
+  const api = `https://huggingface.co/api/models/${model}`;
+  const blobsDir = path.join(testCacheDir, "hub", "models--test--peers", "blobs");
+  const bytes = (text: string) => new TextEncoder().encode(text);
+  const gitSha1 = (data: Uint8Array) => new Bun.CryptoHasher("sha1").update(`blob ${data.byteLength}\0`).update(data).digest("hex");
+  const sha256 = (data: Uint8Array) => new Bun.CryptoHasher("sha256").update(data).digest("hex");
+
+  const files = {
+    "config.json": bytes('{"layers":2}'),
+    "model.safetensors": bytes("0123456789"),
+    "tokenizer.json": bytes("no digest on this mirror"),
+  } as const;
+  type FilePath = keyof typeof files;
+  const etagOf: Record<FilePath, string> = {
+    "config.json": gitSha1(files["config.json"]),
+    "model.safetensors": sha256(files["model.safetensors"]),
+    "tokenizer.json": "e".repeat(40),
+  };
+  const hubGets: string[] = [];
+
+  function fakeHub() {
+    hubGets.length = 0;
+    return spyOn(globalThis, "fetch").mockImplementation((async (input, init) => {
+      const url = String(input);
+      if (url === api) return Response.json({ sha: commit });
+      if (url === `${api}/tree/${commit}?recursive=true`) {
+        return Response.json([
+          { type: "file", path: "config.json", size: files["config.json"].byteLength, oid: etagOf["config.json"] },
+          { type: "file", path: "model.safetensors", size: 135, oid: "f".repeat(40), lfs: { size: files["model.safetensors"].byteLength, oid: etagOf["model.safetensors"] } },
+          { type: "file", path: "tokenizer.json", size: files["tokenizer.json"].byteLength },
+        ]);
+      }
+      const filePath = url.replace(`https://huggingface.co/${model}/resolve/${commit}/`, "") as FilePath;
+      if (filePath in files) {
+        if (init?.method === "HEAD") return new Response(null, { headers: { etag: `"${etagOf[filePath]}"` } });
+        hubGets.push(filePath);
+        return new Response(files[filePath]);
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch);
+  }
+
+  type Behaviour = "good" | "fail" | "corrupt" | "half";
+  const calls: string[] = [];
+
+  // A source that writes into the incomplete file the way a peer copy would, resuming whatever is already there.
+  function peer(name: string, behaviour: Behaviour | ((path: string) => Behaviour), seen: { path: string; existing: number }[] = []): FileSource {
+    return {
+      name,
+      fetch: async ({ file, incompletePath }) => {
+        const content = files[file.path as FilePath];
+        const existing = fs.existsSync(incompletePath) ? fs.statSync(incompletePath).size : 0;
+        const act = typeof behaviour === "function" ? behaviour(file.path) : behaviour;
+        calls.push(`${name}:${file.path}`);
+        seen.push({ path: file.path, existing });
+        if (act === "fail") return false;
+        if (act === "corrupt") {
+          fs.writeFileSync(incompletePath, content.map((byte) => byte ^ 1));
+          return true;
+        }
+        if (act === "half") {
+          fs.writeFileSync(incompletePath, content.subarray(0, Math.floor(content.byteLength / 2)));
+          return false;
+        }
+        fs.appendFileSync(incompletePath, content.subarray(existing));
+        return true;
+      },
+    };
+  }
+
+  const everyFile = (sources: FileSource[]): FindSources => async (keyed) => new Map(keyed.map(({ cacheKey }) => [cacheKey, sources]));
+  const blob = (filePath: FilePath) => new Uint8Array(fs.readFileSync(path.join(blobsDir, etagOf[filePath])));
+
+  beforeEach(() => {
+    calls.length = 0;
+  });
+
+  afterEach(() => {
+    fs.rmSync(testCacheDir, { recursive: true, force: true });
+  });
+
+  test("asks peers once for the files it can verify, and fetches only the rest from Hugging Face", async () => {
+    const hub = fakeHub();
+    const asked: { path: string; cacheKey: string; digest: string }[][] = [];
+    const progress: number[] = [];
+    try {
+      await downloadModel(model, async (value) => { progress.push(value); }, [], {
+        findSources: async (keyed) => {
+          asked.push(keyed.map(({ file, cacheKey }) => ({ path: file.path, cacheKey, digest: file.digest })));
+          return everyFile([peer("node-b", "good")])(keyed);
+        },
+      });
+      expect(asked).toEqual([[
+        { path: "config.json", cacheKey: etagOf["config.json"], digest: etagOf["config.json"] },
+        { path: "model.safetensors", cacheKey: etagOf["model.safetensors"], digest: etagOf["model.safetensors"] },
+      ]]);
+      expect(hubGets).toEqual(["tokenizer.json"]);
+      for (const filePath of Object.keys(files) as FilePath[]) expect(blob(filePath)).toEqual(files[filePath]);
+      expect(progress.at(-1)).toBe(1);
+      expect(progress).toEqual(progress.toSorted((a, b) => a - b));
+    } finally {
+      hub.mockRestore();
+    }
+  });
+
+  test("tries each peer in turn, rejecting a corrupt copy, before going to Hugging Face", async () => {
+    const hub = fakeHub();
+    try {
+      await downloadModel(model, async () => {}, [], { findSources: everyFile([peer("a", "fail"), peer("b", "corrupt"), peer("c", "good")]) });
+      expect(calls.filter((call) => call.endsWith("model.safetensors"))).toEqual(["a:model.safetensors", "b:model.safetensors", "c:model.safetensors"]);
+      expect(blob("model.safetensors")).toEqual(files["model.safetensors"]);
+      expect(hubGets).toEqual(["tokenizer.json"]);
+    } finally {
+      hub.mockRestore();
+    }
+  });
+
+  test("resumes a copy that broke off from the next source, starting with the group's leader", async () => {
+    const hub = fakeHub();
+    const seen: { path: string; existing: number }[] = [];
+    try {
+      const leader = peer("leader", (filePath) => (filePath === "model.safetensors" ? "half" : "good"));
+      await downloadModel(model, async () => {}, [], { source: leader, findSources: everyFile([peer("mesh", "good", seen)]) });
+      expect(calls.filter((call) => call.endsWith("model.safetensors"))).toEqual(["leader:model.safetensors", "mesh:model.safetensors"]);
+      expect(seen.find(({ path: filePath }) => filePath === "model.safetensors")?.existing).toBe(5);
+      expect(blob("model.safetensors")).toEqual(files["model.safetensors"]);
+      expect(hubGets).toEqual(["tokenizer.json"]);
+    } finally {
+      hub.mockRestore();
+    }
+  });
+
+  test("falls back to Hugging Face once every peer has failed", async () => {
+    const hub = fakeHub();
+    try {
+      await downloadModel(model, async () => {}, [], { findSources: everyFile([peer("a", "fail"), peer("b", "corrupt")]) });
+      expect(hubGets.toSorted()).toEqual(["config.json", "model.safetensors", "tokenizer.json"]);
+      for (const filePath of Object.keys(files) as FilePath[]) expect(blob(filePath)).toEqual(files[filePath]);
+    } finally {
+      hub.mockRestore();
+    }
+  });
+
+  test("tries the leader once when the peers list it too", async () => {
+    const hub = fakeHub();
+    try {
+      await downloadModel(model, async () => {}, [], {
+        source: peer("leader", "fail"),
+        findSources: everyFile([peer("leader", "fail"), peer("other", "good")]),
+      });
+      expect(calls.filter((call) => call.endsWith("config.json"))).toEqual(["leader:config.json", "other:config.json"]);
+    } finally {
+      hub.mockRestore();
+    }
+  });
+
+  test("downloads from Hugging Face when asking the peers fails", async () => {
+    const hub = fakeHub();
+    try {
+      await downloadModel(model, async () => {}, [], { findSources: async () => { throw new Error("mesh down"); } });
+      expect(hubGets.toSorted()).toEqual(["config.json", "model.safetensors", "tokenizer.json"]);
     } finally {
       hub.mockRestore();
     }

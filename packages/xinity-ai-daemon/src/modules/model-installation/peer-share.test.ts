@@ -12,7 +12,7 @@ mock.module("../../logger", () => ({
   rootLogger: { child: () => ({ info: () => {}, warn: () => {}, error: () => {}, debug: () => {} }) },
 }));
 
-const { meshShareHandler, peerShareHandler, peerSourceFor } = await import("./peer-share");
+const { findPeerSources, meshShareHandler, peerFileSource, peerShareHandler, peerSourceFor, rankHolders, uploadLimiter } = await import("./peer-share");
 const { signMeshRequest } = await import("../mesh-request-auth");
 const { havePathFor } = await import("./peer-file-query");
 const { rememberVerifiedBlob } = await import("./cached-blob-check");
@@ -397,5 +397,145 @@ describe("peerSourceFor", () => {
         fetchSpy.mockRestore();
       }
     }
+  });
+});
+
+describe("choosing peers for a file", () => {
+  const target = (name: string) => ({ name, url: `http://${name}`, authorize: async () => "" });
+  const holder = (name: string, availability: "verified" | "unverified" | "downloading") => ({ peer: target(name), availability });
+
+  test("puts verified copies first, then unverified ones, then copies still downloading", () => {
+    const ranked = rankHolders("node-a", "k".repeat(64), [holder("p1", "downloading"), holder("p2", "unverified"), holder("p3", "verified")]);
+    expect(ranked.map(({ availability }) => availability)).toEqual(["verified", "unverified", "downloading"]);
+  });
+
+  test("orders equally ready peers the same way on every retry, but differently from node to node", () => {
+    const holders = ["p1", "p2", "p3", "p4"].map((name) => holder(name, "verified"));
+    const first = (selfId: string) => rankHolders(selfId, "k".repeat(64), holders)[0]!.peer.name;
+
+    expect(rankHolders("node-a", "k".repeat(64), holders)).toEqual(rankHolders("node-a", "k".repeat(64), holders.toReversed()));
+    expect(new Set(Array.from({ length: 12 }, (_, index) => first(`node-${index}`))).size).toBeGreaterThan(1);
+  });
+
+  test("asks the peers once and offers at most three of them per file", async () => {
+    const peers = ["p1", "p2", "p3", "p4"].map(target);
+    const asked: unknown[] = [];
+    const find = findPeerSources("node-a", peers, async (askedPeers, repository, files) => {
+      asked.push({ peers: askedPeers.map(({ name }) => name), repository, files });
+      return new Map([["k".repeat(64), peers.map((peer) => ({ peer, availability: "verified" as const }))]]);
+    });
+    const file = { repository: model, revision: "a".repeat(40), path: "w.safetensors", size: 10, digestAlgorithm: "sha256" as const, digest: sha256 };
+
+    const sources = await find([{ file, cacheKey: "k".repeat(64) }]);
+    expect(asked).toEqual([{ peers: ["p1", "p2", "p3", "p4"], repository: model, files: [{ cacheKey: "k".repeat(64), digest: sha256, size: 10 }] }]);
+    expect(sources.get("k".repeat(64))).toHaveLength(3);
+    expect(await findPeerSources("node-a", [])([{ file, cacheKey: "k".repeat(64) }])).toEqual(new Map());
+  });
+});
+
+describe("copying a file from a mesh member", () => {
+  const SERVER = "00000000-0000-4000-8000-000000000002";
+  const CLIENT = "00000000-0000-4000-8000-000000000001";
+  const client = generateNodeKeypair();
+  const copyDir = path.join(testCacheDir, "mesh-copies");
+
+  test("copies a verified file from a member, signed with the node key, and declines once the member lacks it", async () => {
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: meshShareHandler({ selfId: SERVER, publicKeyOf: (id) => (id === CLIENT ? client.publicKey : undefined), isShareable: async () => true }),
+    });
+    try {
+      const source = peerFileSource({
+        name: SERVER,
+        url: `http://127.0.0.1:${server.port}`,
+        authorize: (request) => signMeshRequest(async (payload) => signAsNode(client.privateKeyPem, payload), CLIENT, SERVER, request),
+      });
+      fs.mkdirSync(copyDir, { recursive: true });
+      const request = (etag: string) => ({
+        file: { repository: model, revision: "a".repeat(40), path: "w.safetensors", size: 10, digestAlgorithm: "sha256" as const, digest: sha256 },
+        etag, incompletePath: path.join(copyDir, `${etag}.incomplete`), stallMs: 1000, onBytes: async () => {},
+      });
+
+      expect(await source.fetch(request(finished))).toBe(true);
+      expect(new Uint8Array(fs.readFileSync(request(finished).incompletePath))).toEqual(contents);
+      expect(await source.fetch(request("9".repeat(64)))).toBe(false);
+    } finally {
+      await server.stop(true);
+    }
+  });
+});
+
+describe("uploadLimiter", () => {
+  const big = new Uint8Array(4 * 1024 * 1024).fill(1);
+  const serve = () => Promise.resolve(new Response(big));
+
+  test("refuses a third transfer while two run, and frees a slot once a body has been read", async () => {
+    const upload = uploadLimiter(2);
+    const first = await upload(serve);
+    const second = await upload(serve);
+
+    const third = await upload(serve);
+    expect(third.status).toBe(503);
+    expect(third.headers.get("retry-after")).toBe("5");
+
+    expect((await first.arrayBuffer()).byteLength).toBe(big.byteLength);
+    expect((await upload(serve)).status).toBe(200);
+    await second.body?.cancel();
+  });
+
+  test("frees a slot when the reader goes away, and never holds one for an answer without a file", async () => {
+    const upload = uploadLimiter(1);
+    const abandoned = await upload(serve);
+    await abandoned.body!.cancel();
+    expect((await upload(() => Promise.resolve(Response.json({ state: "absent" }, { status: 404 })))).status).toBe(404);
+    const next = await upload(serve);
+    expect(next.status).toBe(200);
+    await next.body?.cancel();
+  });
+
+  test("frees a slot when a real client disconnects mid-transfer", async () => {
+    const upload = uploadLimiter(1);
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => upload(() => Promise.resolve(new Response(new Uint8Array(64 * 1024 * 1024)))) });
+    try {
+      const controller = new AbortController();
+      const res = await fetch(`http://127.0.0.1:${server.port}/`, { signal: controller.signal });
+      const reader = res.body!.getReader();
+      await reader.read();
+      expect((await fetch(`http://127.0.0.1:${server.port}/`)).status).toBe(503);
+
+      controller.abort();
+      await reader.cancel().catch(() => {});
+      let status = 503;
+      for (let attempt = 0; attempt < 50 && status === 503; attempt++) {
+        await Bun.sleep(20);
+        const retry = await fetch(`http://127.0.0.1:${server.port}/`);
+        status = retry.status;
+        await retry.body?.cancel();
+      }
+      expect(status).toBe(200);
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("leaves the coupling unlimited and the mesh's file queries outside the limit", async () => {
+    const SERVER = "00000000-0000-4000-8000-000000000002";
+    const MEMBER = "00000000-0000-4000-8000-000000000001";
+    const member = generateNodeKeypair();
+    const handleMesh = meshShareHandler({ selfId: SERVER, publicKeyOf: () => member.publicKey, isShareable: async () => true, maxUploads: 1 });
+    const sign = (method: string, signedPath: string) => signMeshRequest(async (payload) => signAsNode(member.privateKeyPem, payload), MEMBER, SERVER, { method, path: signedPath });
+
+    const holding = await handleMesh(new Request(`http://10.0.0.2:29401${finishedPath}`, { headers: { authorization: await sign("GET", finishedPath) } }));
+    expect(holding.status).toBe(200);
+    expect((await handleMesh(new Request(`http://10.0.0.2:29401${finishedPath}`, { headers: { authorization: await sign("GET", finishedPath) } }))).status).toBe(503);
+
+    const body = JSON.stringify({ repository: model, files: [{ cacheKey: finished, digest: sha256, size: 10 }] });
+    const query = await handleMesh(new Request(`http://10.0.0.2:29401${havePathFor(body)}`, { method: "POST", headers: { authorization: await sign("POST", havePathFor(body)) }, body }));
+    expect(query.status).toBe(200);
+
+    const coupled = await Promise.all([get(finishedPath), get(finishedPath), get(finishedPath)]);
+    expect(coupled.map(({ status }) => status)).toEqual([200, 200, 200]);
+    await holding.body?.cancel();
   });
 });

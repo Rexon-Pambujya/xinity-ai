@@ -13,16 +13,19 @@ import {
   CACHE_KEY,
   DIGEST,
   HAVE_PATH,
+  HOLDER_PREFERENCE,
   MAX_QUERY_BYTES,
   REPOSITORY,
   fileQuerySchema,
+  findFilesOnPeers,
   havePathFor,
+  type FileHolder,
   type FileQuery,
   type FileQueryAnswer,
   type PeerFileAvailability,
   type PeerTarget,
 } from "./peer-file-query";
-import { cachedRepoDir, streamResumed, type FileRequest, type FileSource } from "./vllm-download";
+import { cachedRepoDir, streamResumed, type FileRequest, type FileSource, type FindSources } from "./vllm-download";
 
 const log = rootLogger.child({ name: "peer-share" });
 
@@ -123,8 +126,64 @@ async function answerFileQuery({ repository, files }: FileQuery): Promise<FileQu
 }
 
 type Authenticate = (req: Request, path: string) => { ok: true } | { ok: false; reason: string };
+type Upload = (serve: () => Promise<Response>) => Promise<Response>;
 
-function createShareHandler(authenticate: Authenticate, isShareable: (model: string) => Promise<boolean>) {
+const unlimited: Upload = (serve) => serve();
+
+/**
+ * Lets at most `max` file transfers run at once. A slot is held until the body has been sent, has failed or
+ * was cancelled by a client that went away, so a stalled reader cannot keep it forever past its own stall.
+ */
+export function uploadLimiter(max: number): Upload {
+  let active = 0;
+  return async (serve) => {
+    if (active >= max) {
+      return new Response("Busy, try another peer", { status: 503, headers: { "retry-after": "5" } });
+    }
+    active++;
+    let released = false;
+    const release = () => {
+      if (!released) {
+        released = true;
+        active--;
+      }
+    };
+    try {
+      const res = await serve();
+      if (!res.body || (res.status !== 200 && res.status !== 206)) {
+        release();
+        return res;
+      }
+      const reader = res.body.getReader();
+      const body = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          try {
+            const { done, value } = await reader.read();
+            if (done) {
+              release();
+              controller.close();
+            } else {
+              controller.enqueue(value);
+            }
+          } catch (err) {
+            release();
+            controller.error(err);
+          }
+        },
+        cancel(reason) {
+          release();
+          return reader.cancel(reason);
+        },
+      }, { highWaterMark: 0 });
+      return new Response(body, { status: res.status, headers: res.headers });
+    } catch (err) {
+      release();
+      throw err;
+    }
+  };
+}
+
+function createShareHandler(authenticate: Authenticate, isShareable: (model: string) => Promise<boolean>, upload: Upload = unlimited) {
   return async (req: Request): Promise<Response> => {
     const parsed = shareRequestOf(req);
     if (parsed instanceof Response) {
@@ -138,7 +197,8 @@ function createShareHandler(authenticate: Authenticate, isShareable: (model: str
       if (!(await isShareable(parsed.blob.model))) {
         return new Response("Not shared", { status: 403 });
       }
-      return serveCachedBlob(parsed.blob, req.headers.get("range"));
+      const blob = parsed.blob;
+      return upload(() => serveCachedBlob(blob, req.headers.get("range")));
     }
     const query = await readFileQuery(req, parsed.bodyDigest).catch(() => new Response("Bad Request", { status: 400 }));
     if (query instanceof Response) {
@@ -160,19 +220,24 @@ export function peerShareHandler(secret: () => string): (req: Request) => Promis
   );
 }
 
+// Mesh members may all want files from one node at once, which would otherwise split its uplink many ways.
+const MAX_MESH_UPLOADS = 2;
+
 export type MeshShareOptions = {
   selfId: string;
   /** The key the tether currently lists for a mesh member, or nothing for a node that is not one. */
   publicKeyOf: (nodeId: string) => string | undefined;
   isShareable: (model: string) => Promise<boolean>;
+  maxUploads?: number;
 };
 
 /** Serves the other mesh members, which sign with their own node keys, files of shareable repositories only. */
-export function meshShareHandler({ selfId, publicKeyOf, isShareable }: MeshShareOptions): (req: Request) => Promise<Response> {
+export function meshShareHandler({ selfId, publicKeyOf, isShareable, maxUploads = MAX_MESH_UPLOADS }: MeshShareOptions): (req: Request) => Promise<Response> {
   const verify = createMeshRequestVerifier(selfId, publicKeyOf);
   return createShareHandler(
     (req, signedPath) => verify(req.headers.get("authorization"), { method: req.method, path: signedPath }),
     isShareable,
+    uploadLimiter(maxUploads),
   );
 }
 
@@ -222,8 +287,7 @@ export async function sharePeerFilesFor(installations: SyncInstallation[]): Prom
 const PEER_POLL_MS = 5_000;
 
 async function copyFromPeer(
-  url: string,
-  machine: string,
+  peer: PeerTarget,
   { file, etag, incompletePath, stallMs, onBytes }: FileRequest,
 ): Promise<boolean> {
   const model = file.repository;
@@ -231,10 +295,10 @@ async function copyFromPeer(
   let peerProgress = "";
   let grewAt = Date.now();
   // The peer serves only files it has finished and verified, so one it is still downloading or hashing is
-  // waited for while that makes progress.
-  const request = (fromByte: number, signal: AbortSignal) => fetch(`${url}${blobPath}`, {
+  // waited for while that makes progress. Every attempt is signed anew, since a signature is accepted once.
+  const request = async (fromByte: number, signal: AbortSignal) => fetch(`${peer.url}${blobPath}`, {
     headers: {
-      authorization: signRequest(config.tether.secret, { method: "GET", path: blobPath }),
+      authorization: await peer.authorize({ method: "GET", path: blobPath }),
       ...(fromByte > 0 ? { Range: `bytes=${fromByte}-` } : {}),
     },
     signal,
@@ -244,11 +308,11 @@ async function copyFromPeer(
     try {
       outcome = await streamResumed(incompletePath, stallMs, onBytes, request);
     } catch (err) {
-      log.warn({ err, model, etag, peer: machine }, "Copy from the peer failed, downloading the file instead");
+      log.warn({ err, model, etag, peer: peer.name }, "Copy from the peer failed");
       return false;
     }
     if (outcome === "interrupted") {
-      log.warn({ model, etag, peer: machine }, "Copy from the peer was interrupted, downloading the file instead");
+      log.warn({ model, etag, peer: peer.name }, "Copy from the peer was interrupted");
       return false;
     }
     if (outcome === "written") {
@@ -256,6 +320,7 @@ async function copyFromPeer(
     }
     const peerFile = outcome.status === 404 ? (await outcome.json().catch(() => undefined)) as PeerFileState | undefined : undefined;
     if (peerFile?.state !== "downloading" && peerFile?.state !== "verifying") {
+      await outcome.body?.cancel().catch(() => {});
       return false;
     }
     const progress = `${peerFile.state}:${peerFile.bytes}`;
@@ -268,7 +333,11 @@ async function copyFromPeer(
   return false;
 }
 
-/** The leader of this node's group, asked over the coupling with the stack's secret like its file transfers. */
+export function peerFileSource(peer: PeerTarget): FileSource {
+  return { name: peer.name, fetch: (request) => copyFromPeer(peer, request) };
+}
+
+/** The leader of this node's group, reached over the coupling with the stack's secret. */
 export function groupLeaderTarget(group: DesiredGroup | null | undefined): PeerTarget | undefined {
   if (!group || group.rank === 0 || !group.masterHost.address) {
     return undefined;
@@ -281,12 +350,35 @@ export function groupLeaderTarget(group: DesiredGroup | null | undefined): PeerT
 }
 
 export function peerSourceFor(group: DesiredGroup | null | undefined): FileSource | undefined {
-  if (!group || group.rank === 0) {
-    return undefined;
-  }
-  const { machineName, address } = group.masterHost;
-  return address ? {
-    name: machineName,
-    fetch: (request) => copyFromPeer(`http://${address}:${PEER_SHARE_PORT}`, machineName, request),
-  } : undefined;
+  const leader = groupLeaderTarget(group);
+  return leader && peerFileSource(leader);
+}
+
+const MAX_PEERS_PER_FILE = 3;
+
+/**
+ * Orders the holders of one file: verified copies first, then by a hash of the asking node, the file and the
+ * peer. Each node thus starts with a different peer for the same file, the same one on every retry.
+ */
+export function rankHolders(selfId: string, cacheKey: string, holders: readonly FileHolder[]): FileHolder[] {
+  const spread = (holder: FileHolder) => new Bun.CryptoHasher("sha256").update(`${selfId}\0${cacheKey}\0${holder.peer.name}`).digest("hex");
+  return holders
+    .map((holder) => ({ holder, rank: HOLDER_PREFERENCE[holder.availability], spread: spread(holder) }))
+    .toSorted((a, b) => a.rank - b.rank || (a.spread < b.spread ? -1 : a.spread > b.spread ? 1 : 0))
+    .map(({ holder }) => holder);
+}
+
+/** Asks the given peers about a model's files once, and lists up to three of them to try for each file. */
+export function findPeerSources(selfId: string, peers: readonly PeerTarget[], ask = findFilesOnPeers): FindSources {
+  return async (files) => {
+    const repository = files[0]?.file.repository;
+    if (!repository || peers.length === 0) {
+      return new Map();
+    }
+    const holders = await ask(peers, repository, files.map(({ file, cacheKey }) => ({ cacheKey, digest: file.digest, size: file.size })));
+    return new Map([...holders].map(([cacheKey, list]) => [
+      cacheKey,
+      rankHolders(selfId, cacheKey, list).slice(0, MAX_PEERS_PER_FILE).map(({ peer }) => peerFileSource(peer)),
+    ]));
+  };
 }

@@ -44,7 +44,8 @@ export type PeerTarget = {
 
 export type FileHolder = { peer: PeerTarget; availability: Exclude<PeerFileAvailability, "absent"> };
 
-const PREFERENCE: Record<FileHolder["availability"], number> = { verified: 0, unverified: 1, downloading: 2 };
+/** A finished, verified copy beats one nobody has hashed yet, which beats one still on its way. */
+export const HOLDER_PREFERENCE: Record<FileHolder["availability"], number> = { verified: 0, unverified: 1, downloading: 2 };
 
 const DEFAULT_PEER_TIMEOUT_MS = 5_000;
 const DEFAULT_DEADLINE_MS = 15_000;
@@ -107,7 +108,7 @@ export async function findFilesOnPeers(
   await Promise.all(Array.from({ length: Math.min(concurrency, peers.length) }, worker));
 
   for (const list of holders.values()) {
-    list.sort((a, b) => PREFERENCE[a.availability] - PREFERENCE[b.availability]);
+    list.sort((a, b) => HOLDER_PREFERENCE[a.availability] - HOLDER_PREFERENCE[b.availability]);
   }
   return holders;
 }

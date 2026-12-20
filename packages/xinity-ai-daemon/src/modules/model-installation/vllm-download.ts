@@ -51,7 +51,7 @@ export async function downloadModel(
   model: string,
   onProgress: (progress: number) => Promise<void>,
   userPatterns: readonly string[] = [],
-  { stallMs = DEFAULT_STALL_MS, source, revision }: { stallMs?: number; source?: FileSource; revision?: string } = {},
+  { stallMs = DEFAULT_STALL_MS, source, revision, findSources }: DownloadOptions = {},
 ): Promise<void> {
   const repoDir = cachedRepoDir(model);
   const blobsDir = path.join(repoDir, "blobs");
@@ -87,17 +87,29 @@ export async function downloadModel(
   const snapshotDir = path.join(repoDir, "snapshots", commitHash);
   await mkdir(snapshotDir, { recursive: true });
 
-  let completedBytes = 0;
-
+  // Peers are asked once for the whole model, which needs every file's cache key up front.
+  const keyed: KeyedFile[] = [];
   for (const file of files) {
+    keyed.push({ file, cacheKey: await resolveCacheKey(file, stallMs) });
+  }
+  const peerSources = await findPeerSources(findSources, keyed, model);
+
+  let completedBytes = 0;
+  const bytesFrom: Record<FileOrigin, number> = { cache: 0, peer: 0, hub: 0 };
+
+  for (const { file, cacheKey } of keyed) {
+    // The group's leader comes first, since it waits for files it is still downloading itself.
+    const sources = [source, ...(peerSources.get(cacheKey) ?? []).filter((peer) => peer.name !== source?.name)]
+      .filter((candidate): candidate is FileSource => candidate !== undefined);
     let streamedBytes = 0;
-    await downloadFileToCache(file, blobsDir, snapshotDir, { stallMs, source }, async (bytes) => {
+    const origin = await downloadFileToCache(file, cacheKey, blobsDir, snapshotDir, { stallMs, sources }, async (bytes) => {
       // Retries can start over. Only report completion after verification and linking.
       if (bytes <= streamedBytes || bytes >= file.size) return;
       streamedBytes = bytes;
       return onProgress((completedBytes + streamedBytes) / totalBytes);
     });
 
+    bytesFrom[origin] += file.size;
     completedBytes += file.size;
     if (completedBytes < totalBytes) await onProgress(completedBytes / totalBytes);
   }
@@ -108,7 +120,20 @@ export async function downloadModel(
     await writeFile(path.join(refsDir, "main"), commitHash);
   }
   await onProgress(1);
-  log.info({ model }, "Model download complete");
+  log.info({ model, bytesFromCache: bytesFrom.cache, bytesFromPeers: bytesFrom.peer, bytesFromHub: bytesFrom.hub }, "Model download complete");
+}
+
+async function findPeerSources(findSources: FindSources | undefined, keyed: readonly KeyedFile[], model: string) {
+  const identified = keyed.filter((entry): entry is KeyedFile<IdentifiedModelFile> => entry.file.digest !== null);
+  if (!findSources || identified.length === 0) {
+    return new Map<string, FileSource[]>();
+  }
+  try {
+    return await findSources(identified);
+  } catch (err) {
+    log.warn({ err, model }, "Could not ask peers for model files, downloading them instead");
+    return new Map<string, FileSource[]>();
+  }
 }
 
 export function cachedRepoDir(model: string): string {
@@ -154,42 +179,47 @@ async function listRepoFiles(model: string, stallMs: number, revision?: string):
 
 // Installations may share a cache key and hence the same .incomplete file. Each waiter
 // rechecks the blob against its own manifest, even when the previous writer failed.
-const blobWrites = new Map<string, Promise<void>>();
+const blobWrites = new Map<string, Promise<unknown>>();
 
-async function withBlobLock(blobPath: string, write: () => Promise<void>): Promise<void> {
+async function withBlobLock<T>(blobPath: string, write: () => Promise<T>): Promise<T> {
   const previous = blobWrites.get(blobPath) ?? Promise.resolve();
   const current = previous.then(write, write);
   blobWrites.set(blobPath, current);
   try {
-    await current;
+    return await current;
   } finally {
     if (blobWrites.get(blobPath) === current) blobWrites.delete(blobPath);
   }
 }
 
-async function downloadFileToCache(
-  file: ModelFile,
-  blobsDir: string,
-  snapshotDir: string,
-  { stallMs, source }: { stallMs: number; source?: FileSource },
-  onBytes: (bytes: number) => Promise<void>,
-): Promise<void> {
-  const { repository: model, revision, path: filePath } = file;
-  const resolveUrl = hfUrl(`/${model}/resolve/${revision}/${filePath}`);
+const resolveUrlOf = ({ repository, revision, path: filePath }: ModelFile) => hfUrl(`/${repository}/resolve/${revision}/${filePath}`);
 
-  // Resolve etag (blob filename) via HEAD, preferring x-linked-etag
-  const headRes = await withinStall(stallMs, (signal) => hfFetch(resolveUrl, { method: "HEAD", redirect: "follow", signal }));
+// The etag names the blob in the cache. HEAD prefers x-linked-etag, which the Hub sets for LFS and Xet files.
+async function resolveCacheKey(file: ModelFile, stallMs: number): Promise<string> {
+  const headRes = await withinStall(stallMs, (signal) => hfFetch(resolveUrlOf(file), { method: "HEAD", redirect: "follow", signal }));
   const rawEtag = headRes.headers.get("x-linked-etag") ?? headRes.headers.get("etag");
-  if (!rawEtag) throw new Error(`No etag returned for ${filePath}`);
+  if (!rawEtag) throw new Error(`No etag returned for ${file.path}`);
 
   const etag = cleanEtag(rawEtag);
   if (!etag || etag === "." || etag === ".." || /[\\/:]/.test(etag) || etag.endsWith(".incomplete")) {
-    throw new Error(`Invalid cache key for ${filePath}`);
+    throw new Error(`Invalid cache key for ${file.path}`);
   }
+  return etag;
+}
+
+async function downloadFileToCache(
+  file: ModelFile,
+  etag: string,
+  blobsDir: string,
+  snapshotDir: string,
+  { stallMs, sources }: { stallMs: number; sources: readonly FileSource[] },
+  onBytes: (bytes: number) => Promise<void>,
+): Promise<FileOrigin> {
   const blobPath = path.join(blobsDir, etag);
-  await withBlobLock(blobPath, async () => {
-    await ensureBlob(file, blobPath, resolveUrl, { etag, stallMs, source, onBytes });
-    await linkSnapshot(snapshotDir, filePath, blobPath);
+  return withBlobLock(blobPath, async () => {
+    const origin = await ensureBlob(file, blobPath, resolveUrlOf(file), { etag, stallMs, sources, onBytes });
+    await linkSnapshot(snapshotDir, file.path, blobPath);
+    return origin;
   });
 }
 
@@ -197,14 +227,17 @@ async function ensureBlob(
   file: ModelFile,
   blobPath: string,
   resolveUrl: string,
-  { etag, stallMs, source, onBytes }: { etag: string; stallMs: number; source?: FileSource; onBytes: FileRequest["onBytes"] },
-): Promise<void> {
+  { etag, stallMs, sources, onBytes }: { etag: string; stallMs: number; sources: readonly FileSource[]; onBytes: FileRequest["onBytes"] },
+): Promise<FileOrigin> {
   const { repository: model, path: filePath, size: expectedSize } = file;
   const verified = async () => {
     if (file.digest !== null) await rememberVerifiedBlob(blobPath, file.digest);
   };
   if (await blobSize(blobPath) !== undefined) {
-    if (await matchesModelFile(blobPath, file)) return verified();
+    if (await matchesModelFile(blobPath, file)) {
+      await verified();
+      return "cache";
+    }
     log.warn({ model, filePath }, "Discarding corrupt cached model file");
     await unlink(blobPath);
   }
@@ -220,10 +253,23 @@ async function ensureBlob(
     return true;
   };
 
-  if (await blobSize(incompletePath) === expectedSize && await promote()) return;
-  if (source && file.digest !== null && (await source.fetch({ file, etag, incompletePath, stallMs, onBytes }))) {
-    if (await promote()) return;
-    log.warn({ model, filePath, peer: source.name }, "Peer file failed verification, downloading from Hugging Face");
+  // A finished copy left by an earlier attempt needs no new bytes from anywhere.
+  if (await blobSize(incompletePath) === expectedSize && await promote()) return "cache";
+  // Only a file with a digest can be checked, so only those are taken from peers. A copy that breaks off is
+  // resumed by the next source, since every source serves the same bytes.
+  if (file.digest !== null) {
+    for (const source of sources) {
+      const started = Date.now();
+      if (!(await source.fetch({ file, etag, incompletePath, stallMs, onBytes }))) {
+        log.info({ model, filePath, peer: source.name }, "Peer could not provide the model file, trying the next source");
+        continue;
+      }
+      if (await promote()) {
+        log.info({ model, filePath, peer: source.name, bytes: expectedSize, ms: Date.now() - started }, "Copied model file from a peer");
+        return "peer";
+      }
+      log.warn({ model, filePath, peer: source.name }, "Peer file failed verification, trying the next source");
+    }
   }
 
   let attemptsWithoutBytes = 0;
@@ -237,7 +283,7 @@ async function ensureBlob(
     // Short reads can resume. A complete but corrupt file needs a clean retry.
     const bytes = await blobSize(incompletePath) ?? 0;
     if (bytes >= expectedSize && (bytes > 0 || outcome === "written")) {
-      if (await promote()) return;
+      if (await promote()) return "hub";
       if (++verificationFailures >= 2) throw new Error(`Model file ${filePath} failed verification twice`);
       log.warn({ model, filePath }, "Model file failed verification, retrying from scratch");
       continue;
@@ -254,6 +300,21 @@ export type FileRequest = { file: IdentifiedModelFile; etag: string; incompleteP
 
 // True means the source finished writing. The downloader verifies the bytes before promotion.
 export type FileSource = { name: string; fetch: (request: FileRequest) => Promise<boolean> };
+
+export type KeyedFile<F extends ModelFile = ModelFile> = { file: F; cacheKey: string };
+
+/** Finds peers holding some of a model's files, listed by cache key in the order to try them. */
+export type FindSources = (files: readonly KeyedFile<IdentifiedModelFile>[]) => Promise<ReadonlyMap<string, readonly FileSource[]>>;
+
+type FileOrigin = "cache" | "peer" | "hub";
+
+type DownloadOptions = {
+  stallMs?: number;
+  /** The group's leader, which members copy from first. */
+  source?: FileSource;
+  revision?: string;
+  findSources?: FindSources;
+};
 
 const ATTEMPTS_WITHOUT_PROGRESS = 5;
 
